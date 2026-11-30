@@ -1,6 +1,8 @@
 """The page's data: one read-only projection of a project's records (the same JSON Stage 1B pushes to Local AI)."""
 import json
 
+import pytest
+
 from lab import page_index
 from loop_fixtures import make_project, minimal_experiment, minimal_question, started
 
@@ -353,6 +355,56 @@ def test_an_approval_blocked_and_over_budget_names_the_blocker_first(tmp_path):
     assert n["action"] == "Fix the plan" and n["command"] == "uv run lab exp check E-028"
     assert n["why"] == "Its model has a fault that would spoil the print, among other problems." and _plain(n["why"])
     assert n["more"] == "95.5 / 45 min per test; E-028-A: non-manifold: open edges"
+
+
+# The same disagreement after approval or a clean check: the status stays approved / ready while the re-check wants a
+# rebuild or is blocked, and `lab exp start` refuses anything but ready or approved. The need never offers the start.
+STAGED = {"at": "2026-11-29T00:30:00+00:00", "file": "E-028.gcode.3mf"}
+
+
+@pytest.mark.parametrize("status", ["approved", "ready"])
+def test_a_startable_test_whose_recheck_wants_a_rebuild_offers_the_build_not_the_start(tmp_path, status):
+    e = _checked("rebuild", [STALE, E028_GUARDS[2]], status)
+    e["builds"][-1]["staged"] = STAGED
+    p = make_project(tmp_path, minimal_question("Q-009", ("E-028",)), [e])
+    index = page_index.build_index(p.root)
+    [n] = index["needs"]
+    assert n["action"] == "Run the build" and n["command"] == "uv run lab exp build E-028 --replace"
+    assert n["urgency"] == 2
+    assert n["why"] == "Its plan changed after it was built, among other problems." and _plain(n["why"])
+    assert n["more"] == "changed since BLD-028-01: build_spec; `lab exp build E-028 --replace`; 95.5 / 45 min per test"
+    assert index["experiments"][0]["staged"] == STAGED  # the record's own field is passed through, not edited
+    bare = page_index._needs(_checked("rebuild", [], status), "2026-11-29T02:00:00+00:00")
+    assert bare["action"] == "Run the build" and "more" not in bare
+    assert bare["why"] == "It has to be built again before it can print." and _plain(bare["why"])
+
+
+@pytest.mark.parametrize("status", ["approved", "ready"])
+def test_a_startable_test_whose_recheck_is_blocked_offers_the_fix_not_the_start(tmp_path, status):
+    e = _checked("blocked", [E028_GUARDS[2], FAULT], status)
+    e["builds"][-1]["staged"] = STAGED
+    p = make_project(tmp_path, minimal_question("Q-009", ("E-028",)), [e])
+    index = page_index.build_index(p.root)
+    [n] = index["needs"]
+    assert n["action"] == "Fix the plan" and n["command"] == "uv run lab exp check E-028"
+    assert n["why"] == "Its model has a fault that would spoil the print, among other problems." and _plain(n["why"])
+    assert n["more"] == "95.5 / 45 min per test; E-028-A: non-manifold: open edges"
+    assert index["experiments"][0]["staged"] == STAGED
+    bare = page_index._needs(_checked("blocked", [], status), "2026-11-29T02:00:00+00:00")
+    assert bare["action"] == "Fix the plan" and "more" not in bare
+    assert bare["why"] == "The check found a problem with this test." and _plain(bare["why"])
+
+
+@pytest.mark.parametrize("status,check,why", [("approved", "approved", "Approved; then record that it started."),
+                                              ("ready", "ready", "Ready to print.")])
+def test_a_startable_test_whose_check_is_fine_still_offers_the_start(tmp_path, status, check, why):
+    passed = [{**g, "ok": True} for g in E028_GUARDS[2:]]
+    n = page_index._needs(_checked(check, passed, status), "2026-11-29T02:00:00+00:00")
+    assert n == {"id": "E-028", "urgency": 1, "action": "Send it to the printer", "why": why,
+                 "command": "uv run lab exp start E-028"}
+    unchecked = minimal_experiment("E-028", "Q-009")
+    unchecked.update(status=status, builds=[{"id": "BLD-028-01", "ok": True}])  # a build no check has been stored for
+    assert page_index._needs(unchecked, "2026-11-29T02:00:00+00:00") == n
 
 
 def test_a_guard_without_plain_words_still_gets_a_plain_sentence(tmp_path):

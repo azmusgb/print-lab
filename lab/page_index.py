@@ -204,19 +204,21 @@ def _needs(e: dict, at: str, root: Path | None = None) -> dict | None:
         why = f"Printing until about {_clock(due)} (estimate). Then {look}" if early else look[0].upper() + look[1:]
         return {"id": eid, "urgency": 0, "action": "Judge the print", "why": why, "due_at": due,
                 "command": _verdict_command(e)}
-    if s == "approved":
-        return {"id": eid, "urgency": 1, "action": "Send it to the printer",
-                "why": "Approved; then record that it started.", "command": f"uv run lab exp start {eid}"}
-    # `lab exp check` leaves the status alone when a re-check comes back rebuild or blocked, and approve then refuses.
-    if s == "needs_approval" and check.get("status") == "rebuild":
+    # `lab exp check` leaves the status alone when a re-check comes back rebuild or blocked, and approve and start
+    # then refuse: the need is what the check calls for, never the step that would be refused.
+    refused = check.get("status") if s in ("needs_approval", "approved", "ready") else None
+    if refused == "rebuild":
         return {"id": eid, "urgency": 2, "action": "Run the build",
                 "why": _plain_why(failed, "rebuild", "It has to be built again before it can print.", "problems"),
                 **more, "command": f"uv run lab exp build {eid} --replace"}
-    if s == "needs_approval" and check.get("status") != "blocked":  # blocked: Fix the plan, below
+    if s == "approved" and refused != "blocked":  # blocked: Fix the plan, below
+        return {"id": eid, "urgency": 1, "action": "Send it to the printer",
+                "why": "Approved; then record that it started.", "command": f"uv run lab exp start {eid}"}
+    if s == "needs_approval" and refused != "blocked":
         return {"id": eid, "urgency": 2, "action": "Approve or drop",
                 "why": _plain_why(failed, "needs_approval", "It needs your approval before it can print.", "reasons"),
                 **more, "command": f'uv run lab exp approve {eid} --reason "..."'}
-    if s == "ready":
+    if s == "ready" and refused != "blocked":
         return {"id": eid, "urgency": 1, "action": "Send it to the printer", "why": "Ready to print.",
                 "command": f"uv run lab exp start {eid}"}
     if check.get("status") == "blocked":
