@@ -56,7 +56,8 @@ def test_needs_you_lists_actions_with_commands_most_urgent_first(tmp_path):
     needs = ix["needs"]
     assert [n["id"] for n in needs] == ["E-004", "E-002"]  # a print to judge, then an approval; never the abandoned
     assert needs[0]["action"] == "Judge the print" and 'lab exp verdict E-004 --rank "B>A|A>B|A=B"' in needs[0]["command"]
-    assert needs[1]["action"] == "Approve or drop" and "63 / 45 min per test" in needs[1]["why"]
+    assert needs[1]["action"] == "Approve or drop" and needs[1]["why"] == "It would take longer than one test is allowed."
+    assert needs[1]["more"] == "63 / 45 min per test"
     assert needs[1]["command"].startswith("uv run lab exp approve E-002 --reason")
 
 
