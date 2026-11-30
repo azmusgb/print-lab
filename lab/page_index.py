@@ -331,12 +331,12 @@ def build_index(pdir: Path, at: str | None = None) -> dict:
     needs = sorted((x["needs"] for x in experiments if x["needs"]), key=lambda n: (n["urgency"], n["id"]))
     needs = [n for n in needs if n["urgency"] < 3 or n["action"] == "Fix the plan"]
     qualification = qualification_summary(paths)
-    fingerprint_material = {
-        "records": {k: r["sha256"] for k, r in sorted(records.items())},
-        "qualification": qualification,
-    }
+    body = {"questions": [_question(q, exps, tol) for q in sorted(questions.values(), key=lambda q: q["id"], reverse=True)],
+            "experiments": experiments, "needs": needs, "qualification": qualification, "problems": problems}
+    # Everything the page is drawn from except the time it was built: Pi Hub keeps the index it has while the
+    # fingerprint matches, so words this code derives (a need's why) must count, not only the records they come from.
+    fingerprint_material = {"records": {k: r["sha256"] for k, r in sorted(records.items())}, **body}
     fingerprint = hashlib.sha256(json.dumps(fingerprint_material, sort_keys=True).encode()).hexdigest()
     return {"schema": SCHEMA, "project": paths.name, "generated_at": at, "fingerprint": fingerprint,
-            "questions": [_question(q, exps, tol) for q in sorted(questions.values(), key=lambda q: q["id"], reverse=True)],
-            "experiments": experiments, "needs": needs, "qualification": qualification,
-            "records": records, "problems": problems}
+            "questions": body["questions"], "experiments": experiments, "needs": needs,
+            "qualification": qualification, "records": records, "problems": problems}

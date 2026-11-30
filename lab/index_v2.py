@@ -164,6 +164,7 @@ def augment_index(pdir: Path, index: dict) -> dict:
         "runs": projected_runs,
         "production": production,
         "qualification": qualification,
+        "problems": problems,  # the ones found here are not in the base fingerprint
     }
     digest = hashlib.sha256(json.dumps(material, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
     index["fingerprint"] = f"{index.get('fingerprint') or ''}:v2{digest}"
