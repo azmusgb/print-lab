@@ -175,3 +175,20 @@ def test_sync_updates_canonical_run_when_legacy_usage_finishes(tmp_path):
     assert canonical["actual"]["g"] == 9.35
     assert out["runs"][0]["status"] == "completed"
     assert out["experiments"][0]["active_run"] is None
+
+
+def test_a_run_record_that_cannot_be_read_changes_the_fingerprint(tmp_path):
+    # Pi Hub keeps the index it has while the fingerprint matches, so a problem found here must change it.
+    paths = ProjectPaths(tmp_path / "projects" / "hex-tile")
+    paths.runs.mkdir(parents=True)
+
+    def index():
+        return augment_index(paths.root, {"schema": "print-lab-index/1", "project": "hex-tile", "fingerprint": "base",
+                                          "experiments": [], "qualification": {}, "problems": [], "records": {}})
+
+    before = index()
+    (paths.runs / "RUN-025-01.json").write_text("{not json")
+    after = index()
+    assert before["problems"] == [] and [p["file"] for p in after["problems"]] == ["runs/RUN-025-01.json"]
+    assert after["runs"] == before["runs"] == []
+    assert after["fingerprint"] != before["fingerprint"]
