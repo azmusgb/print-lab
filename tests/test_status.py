@@ -33,6 +33,12 @@ def test_build_status_and_format(tmp_path):
         assert "Active Print: none (Printer: idle)" in text
         assert "Needs Attention: none (all caught up)" in text
 
+        st["needs"] = [{"id": "E-028", "action": "Fix the plan", "why": "Plain words.", "more": "95.5 / 45 min per test",
+                        "command": "uv run lab exp check E-028"}, {"id": "E-029", "action": "Run the build", "why": "x"}]
+        text = format_status_text(st)
+        assert "    Why:     Plain words.\n    Detail:  95.5 / 45 min per test\n    Command: uv run" in text
+        assert text.count("Detail:") == 1
+
 
 def test_status_cli(tmp_path, capsys, monkeypatch):
     pdir = tmp_path / "projects" / "myproj"

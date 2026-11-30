@@ -176,6 +176,8 @@ def format_status_text(st: dict) -> str:
             lines.append(f"  • [{n['id']}] {n['action']}")
             if n.get("why"):
                 lines.append(f"    Why:     {n['why']}")
+            if n.get("more"):
+                lines.append(f"    Detail:  {n['more']}")
             if n.get("command"):
                 lines.append(f"    Command: {n['command']}")
     else:

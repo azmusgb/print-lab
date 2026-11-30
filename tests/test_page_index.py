@@ -267,3 +267,70 @@ def test_needs_asks_to_restore_missing_or_changed_build_files(tmp_path):
     sliced.write_bytes(b"other")
     assert "bytes changed" in page_index._needs({**e, "status": "approved"}, at, tmp_path)["why"]
     assert page_index._needs(e, at)["action"] == "Approve or drop"  # without a root nothing is read
+
+
+# A need's `why` is one plain sentence (Pi Hub's Home shows it, A37 R5); the checker's own lines go in `more`.
+
+E028_GUARDS = [
+    {"code": "undeclared_difference", "ok": False, "result": "blocked",
+     "message": "geometry mesh differs (E-026-A vs E-028-ANCHOR) — declare it as a dependent adjustment or fix the plan"},
+    {"code": "geometry_warning", "ok": False, "result": "info", "message": "E-028-A: thin wall"},
+    {"code": "per_test_time", "ok": False, "result": "needs_approval", "message": "95.5 / 45 min per test"},
+    {"code": "per_test_material", "ok": False, "result": "needs_approval", "message": "44.1 / 25 g per test"},
+    {"code": "question_time", "ok": False, "result": "needs_approval", "message": "115.9 + 95.5 / 180 min for Q-007"},
+    {"code": "question_material", "ok": True, "result": "needs_approval", "message": "30 + 44.1 / 200 g for Q-007"}]
+
+
+def _checked(status, guards, exp_status="built"):
+    e = minimal_experiment("E-028", "Q-009")
+    e.update(status=exp_status, builds=[{"id": "BLD-028-01", "ok": True, "estimate": {"minutes": 95.5, "g": 44.1},
+                                         "check": {"status": status, "at": "2026-11-29T01:00:00+00:00",
+                                                   "guards": guards}}])
+    return e
+
+
+def _plain(why):
+    """One line, one sentence, and none of the checker's figures or record ids."""
+    return ("\n" not in why and why.endswith(".") and why.count(".") == 1 and not any(c.isdigit() for c in why)
+            and "E-" not in why and "Q-" not in why and len(why) <= 100)
+
+
+def test_a_blocked_plan_says_why_in_one_plain_sentence_and_keeps_the_checkers_lines_in_more(tmp_path):
+    p = make_project(tmp_path, minimal_question("Q-009", ("E-028",)), [_checked("blocked", E028_GUARDS)])
+    [n] = page_index.build_index(p.root)["needs"]
+    assert n["action"] == "Fix the plan" and n["command"] == "uv run lab exp check E-028"
+    assert n["why"] == "Its versions differ in more than the one thing being tested, among other problems."
+    assert _plain(n["why"])
+    assert n["more"] == ("geometry mesh differs (E-026-A vs E-028-ANCHOR) — declare it as a dependent adjustment or "
+                         "fix the plan; 95.5 / 45 min per test; 44.1 / 25 g per test; 115.9 + 95.5 / 180 min for Q-007")
+
+
+def test_a_plan_blocked_for_one_reason_names_only_that(tmp_path):
+    n = page_index._needs(_checked("blocked", E028_GUARDS[:1]), "2026-11-29T02:00:00+00:00")
+    assert n["why"] == "Its versions differ in more than the one thing being tested."
+
+
+def test_an_approval_says_why_in_one_plain_sentence_and_keeps_the_figures_in_more(tmp_path):
+    n = page_index._needs(_checked("needs_approval", E028_GUARDS[3:5], "needs_approval"), "2026-11-29T02:00:00+00:00")
+    assert n["action"] == "Approve or drop"
+    assert n["why"] == "It would use more filament than one test is allowed, among other reasons." and _plain(n["why"])
+    assert n["more"] == "44.1 / 25 g per test; 115.9 + 95.5 / 180 min for Q-007"
+
+
+def test_a_guard_without_plain_words_still_gets_a_plain_sentence(tmp_path):
+    new = [{"code": "some_new_guard", "ok": False, "result": "blocked", "message": "7 of 9 frobs"}]
+    n = page_index._needs(_checked("blocked", new), "2026-11-29T02:00:00+00:00")
+    assert n["why"] == "The check found a problem with this test." and n["more"] == "7 of 9 frobs"
+    none = page_index._needs(_checked("blocked", []), "2026-11-29T02:00:00+00:00")
+    assert none["why"] == "The check found a problem with this test." and "more" not in none
+
+
+def test_every_guard_that_can_fail_has_plain_words():
+    import re
+    from pathlib import Path
+
+    from lab.loop import guards
+    src = Path(guards.__file__).read_text()
+    codes = set(re.findall(r'add\("(\w+)"', src)) - {"geometry_warning"}  # a warning never fails a check
+    assert len(codes) >= 18 and codes == set(guards.PLAIN), sorted(codes ^ set(guards.PLAIN))
+    assert all(_plain(s[0].upper() + s[1:] + ".") for s in guards.PLAIN.values())

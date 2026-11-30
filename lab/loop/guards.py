@@ -10,6 +10,31 @@ from lab.records.store import next_local_id, now, record_lock
 
 BASELINE = ("filament_dried", "vibration_calibration", "nozzle_changed")
 
+# Each guard's failure in plain words, for a reader who doesn't know the lab: the end of a sentence about the
+# experiment, with no figures or record ids (those stay in the guard's message). page_index builds a need's `why`
+# from these; a guard added without one fails tests/test_page_index.py.
+PLAIN = {
+    "owner_stopped": "you stopped its question, so nothing more can print for it",
+    "auto_stopped": "its question stopped itself",
+    "full_part_required": "a full or scaled part always needs your approval",
+    "autonomy_level": "this project is set to ask you before it prints",
+    "refuted_dependency": "it builds on an earlier result that didn't hold up or can't be found",
+    "no_estimate": "it has no finished build to check",
+    "artifact_integrity": "its build files are missing or changed",
+    "stale_build": "its plan changed after it was built",
+    "undeclared_difference": "its versions differ in more than the one thing being tested",
+    "factor_not_applied": "its versions don't differ in the thing being tested",
+    "reference_not_comparable": "it can't be compared with its reference print",
+    "geometry_blocking": "its model has a fault that would spoil the print",
+    "factor_not_realized": "the sliced print shows no real difference between its versions",
+    "per_test_time": "it would take longer than one test is allowed",
+    "per_test_material": "it would use more filament than one test is allowed",
+    "question_time": "it would take its question over its time budget",
+    "question_material": "it would take its question over its filament budget",
+    "retry_limit": "two attempts at it have already failed",
+    "plate_mismatch": "its plate can't be fairly compared with the others",
+}
+
 
 @dataclass
 class Guard:

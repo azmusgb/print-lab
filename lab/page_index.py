@@ -169,6 +169,16 @@ def _clock(iso: str) -> str:
     return datetime.fromisoformat(iso).astimezone().strftime("%H:%M")
 
 
+def _plain_why(failed: list, result: str, fallback: str, others: str) -> str:
+    """One plain sentence for a need whose reason is a failed check: the first failed guard of `result`, in the
+    words lab.loop.guards.PLAIN gives it, and a note that there are more. The guards' own lines travel as `more`."""
+    from lab.loop.guards import PLAIN
+    said = next((PLAIN[g["code"]] for g in failed if g["result"] == result and g.get("code") in PLAIN), None)
+    if not said:
+        return fallback
+    return said[0].upper() + said[1:] + (f", among other {others}." if len(failed) > 1 else ".")
+
+
 def _needs(e: dict, at: str, root: Path | None = None) -> dict | None:
     """What the owner has to do next for this experiment, or None. Urgency: lower first. With root, a build waiting
     on the owner is checked against its frozen files first: approving or sending one whose files are gone or changed
@@ -186,7 +196,8 @@ def _needs(e: dict, at: str, root: Path | None = None) -> dict | None:
                            "(the digests must match); otherwise rebuild.",
                     "command": f"uv run lab exp build {eid} --replace"}
     check = b.get("check") or {}
-    why = "; ".join(g["message"] for g in check.get("guards") or [] if not g["ok"] and g["result"] != "info")
+    failed = [g for g in check.get("guards") or [] if not g["ok"] and g["result"] != "info"]
+    more = {"more": "; ".join(g["message"] for g in failed)} if failed else {}
     if s == "printing" and not e.get("owner_verdict"):
         look, due = f"look at: {e.get('judge_on') or 'the face'}. Photos help.", _due_at(e)
         early = due and datetime.fromisoformat(at) < datetime.fromisoformat(due)
@@ -197,13 +208,16 @@ def _needs(e: dict, at: str, root: Path | None = None) -> dict | None:
         return {"id": eid, "urgency": 1, "action": "Send it to the printer",
                 "why": "Approved; then record that it started.", "command": f"uv run lab exp start {eid}"}
     if s == "needs_approval":
-        return {"id": eid, "urgency": 2, "action": "Approve or drop", "why": why or "over a budget or a full part",
-                "command": f'uv run lab exp approve {eid} --reason "..."'}
+        return {"id": eid, "urgency": 2, "action": "Approve or drop",
+                "why": _plain_why(failed, "needs_approval", "It needs your approval before it can print.", "reasons"),
+                **more, "command": f'uv run lab exp approve {eid} --reason "..."'}
     if s == "ready":
         return {"id": eid, "urgency": 1, "action": "Send it to the printer", "why": "Ready to print.",
                 "command": f"uv run lab exp start {eid}"}
     if check.get("status") == "blocked":
-        return {"id": eid, "urgency": 3, "action": "Fix the plan", "why": why, "command": f"uv run lab exp check {eid}"}
+        return {"id": eid, "urgency": 3, "action": "Fix the plan",
+                "why": _plain_why(failed, "blocked", "The check found a problem with this test.", "problems"),
+                **more, "command": f"uv run lab exp check {eid}"}
     if s in ("built", "planned", "build_failed"):
         nxt = "check" if s == "built" else "build"
         return {"id": eid, "urgency": 3, "action": f"Run the {nxt}", "why": f"It's {s.replace('_', ' ')}.",
