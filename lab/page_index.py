@@ -207,7 +207,12 @@ def _needs(e: dict, at: str, root: Path | None = None) -> dict | None:
     if s == "approved":
         return {"id": eid, "urgency": 1, "action": "Send it to the printer",
                 "why": "Approved; then record that it started.", "command": f"uv run lab exp start {eid}"}
-    if s == "needs_approval":
+    # `lab exp check` leaves the status alone when a re-check comes back rebuild or blocked, and approve then refuses.
+    if s == "needs_approval" and check.get("status") == "rebuild":
+        return {"id": eid, "urgency": 2, "action": "Run the build",
+                "why": _plain_why(failed, "rebuild", "It has to be built again before it can print.", "problems"),
+                **more, "command": f"uv run lab exp build {eid} --replace"}
+    if s == "needs_approval" and check.get("status") != "blocked":  # blocked: Fix the plan, below
         return {"id": eid, "urgency": 2, "action": "Approve or drop",
                 "why": _plain_why(failed, "needs_approval", "It needs your approval before it can print.", "reasons"),
                 **more, "command": f'uv run lab exp approve {eid} --reason "..."'}

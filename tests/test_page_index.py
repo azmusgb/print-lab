@@ -318,6 +318,43 @@ def test_an_approval_says_why_in_one_plain_sentence_and_keeps_the_figures_in_mor
     assert n["more"] == "44.1 / 25 g per test; 115.9 + 95.5 / 180 min for Q-007"
 
 
+# `lab exp check` leaves the status at needs_approval when a re-check comes back rebuild or blocked, and `approve`
+# then refuses: the need says the check's reason and offers what it calls for, never "Approve".
+STALE = {"code": "stale_build", "ok": False, "result": "rebuild",
+         "message": "changed since BLD-028-01: build_spec; `lab exp build E-028 --replace`"}
+FAULT = {"code": "geometry_blocking", "ok": False, "result": "blocked",
+         "message": "E-028-A: non-manifold: open edges"}
+
+
+def test_an_approval_whose_recheck_wants_a_rebuild_says_so_and_offers_the_build(tmp_path):
+    e = _checked("rebuild", [STALE, E028_GUARDS[2]], "needs_approval")
+    p = make_project(tmp_path, minimal_question("Q-009", ("E-028",)), [e])
+    [n] = page_index.build_index(p.root)["needs"]  # still shown: it was waiting on the owner
+    assert n["action"] == "Run the build" and n["command"] == "uv run lab exp build E-028 --replace"
+    assert n["why"] == "Its plan changed after it was built, among other problems." and _plain(n["why"])
+    assert n["more"] == "changed since BLD-028-01: build_spec; `lab exp build E-028 --replace`; 95.5 / 45 min per test"
+    alone = page_index._needs(_checked("rebuild", [STALE], "needs_approval"), "2026-11-29T02:00:00+00:00")
+    assert alone["action"] == "Run the build" and alone["why"] == "Its plan changed after it was built."
+    bare = page_index._needs(_checked("rebuild", [], "needs_approval"), "2026-11-29T02:00:00+00:00")
+    assert bare["why"] == "It has to be built again before it can print." and _plain(bare["why"]) and "more" not in bare
+
+
+def test_an_approval_whose_recheck_is_blocked_says_so_and_offers_the_fix(tmp_path):
+    n = page_index._needs(_checked("blocked", [FAULT], "needs_approval"), "2026-11-29T02:00:00+00:00")
+    assert n["action"] == "Fix the plan" and n["command"] == "uv run lab exp check E-028"
+    assert n["why"] == "Its model has a fault that would spoil the print." and _plain(n["why"])
+    assert n["more"] == "E-028-A: non-manifold: open edges"
+
+
+def test_an_approval_blocked_and_over_budget_names_the_blocker_first(tmp_path):
+    e = _checked("blocked", [E028_GUARDS[2], FAULT], "needs_approval")
+    p = make_project(tmp_path, minimal_question("Q-009", ("E-028",)), [e])
+    [n] = page_index.build_index(p.root)["needs"]
+    assert n["action"] == "Fix the plan" and n["command"] == "uv run lab exp check E-028"
+    assert n["why"] == "Its model has a fault that would spoil the print, among other problems." and _plain(n["why"])
+    assert n["more"] == "95.5 / 45 min per test; E-028-A: non-manifold: open edges"
+
+
 def test_a_guard_without_plain_words_still_gets_a_plain_sentence(tmp_path):
     new = [{"code": "some_new_guard", "ok": False, "result": "blocked", "message": "7 of 9 frobs"}]
     n = page_index._needs(_checked("blocked", new), "2026-11-29T02:00:00+00:00")
