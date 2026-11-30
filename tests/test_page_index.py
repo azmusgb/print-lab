@@ -372,3 +372,24 @@ def test_every_guard_that_can_fail_has_plain_words():
     codes = set(re.findall(r'add\("(\w+)"', src)) - {"geometry_warning"}  # a warning never fails a check
     assert len(codes) >= 18 and codes == set(guards.PLAIN), sorted(codes ^ set(guards.PLAIN))
     assert all(_plain(s[0].upper() + s[1:] + ".") for s in guards.PLAIN.values())
+
+
+def test_the_fingerprint_changes_when_only_the_derived_words_change(tmp_path, monkeypatch):
+    # Pi Hub keeps the index it has when the fingerprint matches (hub/lab.py), so a code change that rewords a need
+    # must change the fingerprint or the new words never arrive.
+    from lab.loop import guards
+    p = _project(tmp_path)
+    before = page_index.build_index(p.root, at="2026-10-26T12:00:00+00:00")
+    monkeypatch.setitem(guards.PLAIN, "per_test_time", "it would run past the time one test may take")
+    after = page_index.build_index(p.root, at="2026-10-26T12:00:00+00:00")
+    assert {k: r["sha256"] for k, r in after["records"].items()} == {k: r["sha256"] for k, r in before["records"].items()}
+    assert after["needs"] != before["needs"]
+    assert after["fingerprint"] != before["fingerprint"]
+
+
+def test_the_fingerprint_is_the_same_when_only_the_time_it_was_built_differs(tmp_path):
+    p = _project(tmp_path)
+    one = page_index.build_index(p.root, at="2026-10-26T12:00:00+00:00")
+    two = page_index.build_index(p.root, at="2026-10-27T08:30:00+00:00")
+    assert one["generated_at"] != two["generated_at"]
+    assert one["fingerprint"] == two["fingerprint"] and len(one["fingerprint"]) == 64
