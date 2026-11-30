@@ -58,7 +58,7 @@ def test_needs_you_lists_actions_with_commands_most_urgent_first(tmp_path):
     needs = ix["needs"]
     assert [n["id"] for n in needs] == ["E-004", "E-002"]  # a print to judge, then an approval; never the abandoned
     assert needs[0]["action"] == "Judge the print" and 'lab exp verdict E-004 --rank "B>A|A>B|A=B"' in needs[0]["command"]
-    assert needs[1]["action"] == "Approve or drop" and needs[1]["why"] == "It would take longer than one test is allowed."
+    assert needs[1]["action"] == "Approve or drop" and needs[1]["why"] == "It's over the time allowed for one test."
     assert needs[1]["more"] == "63 / 45 min per test"
     assert needs[1]["command"].startswith("uv run lab exp approve E-002 --reason")
 
@@ -293,16 +293,17 @@ def _checked(status, guards, exp_status="built"):
 
 
 def _plain(why):
-    """One line, one sentence, and none of the checker's figures or record ids."""
+    """One sentence with none of the checker's figures or record ids, short enough for one line of Pi Hub's Home on
+    a phone: 45 characters is 233 px at most in the need's 13 px type, and a 320 px phone leaves it 250."""
     return ("\n" not in why and why.endswith(".") and why.count(".") == 1 and not any(c.isdigit() for c in why)
-            and "E-" not in why and "Q-" not in why and len(why) <= 100)
+            and "E-" not in why and "Q-" not in why and len(why) <= 45)
 
 
 def test_a_blocked_plan_says_why_in_one_plain_sentence_and_keeps_the_checkers_lines_in_more(tmp_path):
     p = make_project(tmp_path, minimal_question("Q-009", ("E-028",)), [_checked("blocked", E028_GUARDS)])
     [n] = page_index.build_index(p.root)["needs"]
     assert n["action"] == "Fix the plan" and n["command"] == "uv run lab exp check E-028"
-    assert n["why"] == "Its versions differ in more than the one thing being tested, among other problems."
+    assert n["why"] == "Its versions differ in more than one way."
     assert _plain(n["why"])
     assert n["more"] == ("geometry mesh differs (E-026-A vs E-028-ANCHOR) — declare it as a dependent adjustment or "
                          "fix the plan; 95.5 / 45 min per test; 44.1 / 25 g per test; 115.9 + 95.5 / 180 min for Q-007")
@@ -310,13 +311,13 @@ def test_a_blocked_plan_says_why_in_one_plain_sentence_and_keeps_the_checkers_li
 
 def test_a_plan_blocked_for_one_reason_names_only_that(tmp_path):
     n = page_index._needs(_checked("blocked", E028_GUARDS[:1]), "2026-11-29T02:00:00+00:00")
-    assert n["why"] == "Its versions differ in more than the one thing being tested."
+    assert n["why"] == "Its versions differ in more than one way."
 
 
 def test_an_approval_says_why_in_one_plain_sentence_and_keeps_the_figures_in_more(tmp_path):
     n = page_index._needs(_checked("needs_approval", E028_GUARDS[3:5], "needs_approval"), "2026-11-29T02:00:00+00:00")
     assert n["action"] == "Approve or drop"
-    assert n["why"] == "It would use more filament than one test is allowed, among other reasons." and _plain(n["why"])
+    assert n["why"] == "It's over the filament allowed for one test." and _plain(n["why"])
     assert n["more"] == "44.1 / 25 g per test; 115.9 + 95.5 / 180 min for Q-007"
 
 
@@ -333,18 +334,18 @@ def test_an_approval_whose_recheck_wants_a_rebuild_says_so_and_offers_the_build(
     p = make_project(tmp_path, minimal_question("Q-009", ("E-028",)), [e])
     [n] = page_index.build_index(p.root)["needs"]  # still shown: it was waiting on the owner
     assert n["action"] == "Run the build" and n["command"] == "uv run lab exp build E-028 --replace"
-    assert n["why"] == "Its plan changed after it was built, among other problems." and _plain(n["why"])
+    assert n["why"] == "Its plan changed after it was built." and _plain(n["why"])
     assert n["more"] == "changed since BLD-028-01: build_spec; `lab exp build E-028 --replace`; 95.5 / 45 min per test"
     alone = page_index._needs(_checked("rebuild", [STALE], "needs_approval"), "2026-11-29T02:00:00+00:00")
     assert alone["action"] == "Run the build" and alone["why"] == "Its plan changed after it was built."
     bare = page_index._needs(_checked("rebuild", [], "needs_approval"), "2026-11-29T02:00:00+00:00")
-    assert bare["why"] == "It has to be built again before it can print." and _plain(bare["why"]) and "more" not in bare
+    assert bare["why"] == "It has to be built again before printing." and _plain(bare["why"]) and "more" not in bare
 
 
 def test_an_approval_whose_recheck_is_blocked_says_so_and_offers_the_fix(tmp_path):
     n = page_index._needs(_checked("blocked", [FAULT], "needs_approval"), "2026-11-29T02:00:00+00:00")
     assert n["action"] == "Fix the plan" and n["command"] == "uv run lab exp check E-028"
-    assert n["why"] == "Its model has a fault that would spoil the print." and _plain(n["why"])
+    assert n["why"] == "Its model has a fault that would spoil it." and _plain(n["why"])
     assert n["more"] == "E-028-A: non-manifold: open edges"
 
 
@@ -353,7 +354,7 @@ def test_an_approval_blocked_and_over_budget_names_the_blocker_first(tmp_path):
     p = make_project(tmp_path, minimal_question("Q-009", ("E-028",)), [e])
     [n] = page_index.build_index(p.root)["needs"]
     assert n["action"] == "Fix the plan" and n["command"] == "uv run lab exp check E-028"
-    assert n["why"] == "Its model has a fault that would spoil the print, among other problems." and _plain(n["why"])
+    assert n["why"] == "Its model has a fault that would spoil it." and _plain(n["why"])
     assert n["more"] == "95.5 / 45 min per test; E-028-A: non-manifold: open edges"
 
 
@@ -371,12 +372,12 @@ def test_a_startable_test_whose_recheck_wants_a_rebuild_offers_the_build_not_the
     [n] = index["needs"]
     assert n["action"] == "Run the build" and n["command"] == "uv run lab exp build E-028 --replace"
     assert n["urgency"] == 2
-    assert n["why"] == "Its plan changed after it was built, among other problems." and _plain(n["why"])
+    assert n["why"] == "Its plan changed after it was built." and _plain(n["why"])
     assert n["more"] == "changed since BLD-028-01: build_spec; `lab exp build E-028 --replace`; 95.5 / 45 min per test"
     assert index["experiments"][0]["staged"] == STAGED  # the record's own field is passed through, not edited
     bare = page_index._needs(_checked("rebuild", [], status), "2026-11-29T02:00:00+00:00")
     assert bare["action"] == "Run the build" and "more" not in bare
-    assert bare["why"] == "It has to be built again before it can print." and _plain(bare["why"])
+    assert bare["why"] == "It has to be built again before printing." and _plain(bare["why"])
 
 
 @pytest.mark.parametrize("status", ["approved", "ready"])
@@ -387,7 +388,7 @@ def test_a_startable_test_whose_recheck_is_blocked_offers_the_fix_not_the_start(
     index = page_index.build_index(p.root)
     [n] = index["needs"]
     assert n["action"] == "Fix the plan" and n["command"] == "uv run lab exp check E-028"
-    assert n["why"] == "Its model has a fault that would spoil the print, among other problems." and _plain(n["why"])
+    assert n["why"] == "Its model has a fault that would spoil it." and _plain(n["why"])
     assert n["more"] == "95.5 / 45 min per test; E-028-A: non-manifold: open edges"
     assert index["experiments"][0]["staged"] == STAGED
     bare = page_index._needs(_checked("blocked", [], status), "2026-11-29T02:00:00+00:00")
