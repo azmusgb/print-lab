@@ -12,6 +12,11 @@
 - `uvx ruff@0.8.4 check lab tools` must stay clean (undefined names, unused imports and variables; settings in
   `pyproject.toml`). GitHub Actions runs it and `uv run pytest -m "not slow"` on every PR
   (`.github/workflows/checks.yml`).
+- The kit's literals check (`node tools/ui/literals.mjs tools/camera_fit tools/fusion`, held by
+  `tests/test_kit_literals.py`) compares the pages with `.kit-literals-baseline.json`: a colour, size, spacing, radius,
+  shadow, duration, layer or private name written by hand may not be added; one that is removed lowers the baseline in
+  the same PR (run it with `--write-baseline`). Adding to `.kit-literals-allow.json` needs a sentence in the PR saying
+  why.
 - If a change makes an existing test wrong, change that test in its own commit and say why. Never loosen or delete an
   assertion to get a pass.
 - Branch off `main` and open a PR. Never push to `main`.

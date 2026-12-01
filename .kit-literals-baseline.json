@@ -1,0 +1,8 @@
+{
+  "kit": "2.38.0",
+  "files": {
+    "tools/camera_fit/index.html": {
+      "target": 5
+    }
+  }
+}
