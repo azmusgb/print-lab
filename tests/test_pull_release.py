@@ -97,3 +97,163 @@ def test_the_default_mac_watch_is_found_under_home(repo, tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     assert pull.report_release(None, repo=repo) is None  # the test HOME has no mac-watch: nothing queued
 
+
+# ---- Where the checkout stands against GitHub main ---------------------------------------------------------------
+# The release record said "live" while the Mac checkout sat 4 commits behind origin/main. Each report now carries
+# `main`: GitHub main's commit (fetched at most every FETCH_EVERY), the running commit, what main has that the checkout
+# doesn't, and a state of current | behind | unknown. A failed fetch, a missing ref or a value that isn't a commit is
+# unknown with a reason, never current.
+
+def _commit(repo, subject):
+    (repo / "lab" / "cli.py").write_text(f"x = {subject!r}\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", subject)
+
+
+def _sha(repo, ref="HEAD"):
+    return subprocess.run(["git", "-C", str(repo), "rev-parse", ref], capture_output=True, text=True,
+                          check=True).stdout.strip()
+
+
+@pytest.fixture
+def origin(tmp_path):
+    """A bare GitHub stand-in with one commit on main, and a clone of it as the checkout `lab pull` runs from."""
+    bare, seed, clone = tmp_path / "origin.git", tmp_path / "seed", tmp_path / "print-lab"
+    _git(tmp_path, "init", "-q", "--bare", "-b", "main", str(bare))
+    _git(tmp_path, "clone", "-q", str(bare), str(seed))
+    (seed / "lab").mkdir()
+    _commit(seed, "init")
+    _git(seed, "push", "-q", "origin", "HEAD:main")
+    _git(tmp_path, "clone", "-q", str(bare), str(clone))
+    return {"bare": bare, "seed": seed, "clone": clone}
+
+
+def _merge_on_main(seed, *subjects):
+    for s in subjects:
+        _commit(seed, s)
+    _git(seed, "push", "-q", "origin", "HEAD:main")
+
+
+def test_a_checkout_behind_github_main_says_so(origin, watch, monkeypatch, capsys):
+    clone, seed = origin["clone"], origin["seed"]
+    live = _sha(clone)
+    _merge_on_main(seed, "Merge pull request #121 from azmusgb/a", "Fix the cache (#122)", "Tidy a comment",
+                   "Merge pull request #124 from azmusgb/b")
+    got = report(clone, watch, None, monkeypatch)
+    main = got["main"]
+    assert main["state"] == "behind" and main["reason"] is None
+    assert main["live"] == live and main["github_main"] == _sha(seed)
+    assert main["behind"] == {"commits": 4, "prs": [121, 122, 124], "prs_more": 0}
+    assert isinstance(main["fetched_at"], (int, float))
+    sent = calls(watch)[-1]
+    assert sent[:4] == ["--queue-release", "print-lab", live, "0"] and sent[4] == "--main"
+    assert json.loads(sent[5]) == main
+    assert "4 commits behind GitHub main " + _sha(seed)[:7] in capsys.readouterr().out
+
+
+def test_a_checkout_at_github_main_is_current(origin, watch, monkeypatch):
+    got = report(origin["clone"], watch, None, monkeypatch)
+    assert got["main"] == {"state": "current", "reason": None, "github_main": _sha(origin["clone"]),
+                           "live": _sha(origin["clone"]), "fetched_at": got["main"]["fetched_at"],
+                           "behind": {"commits": 0, "prs": [], "prs_more": 0}}
+
+
+def test_a_local_commit_ahead_of_main_is_current(origin, watch, monkeypatch):
+    _commit(origin["clone"], "local work")
+    assert report(origin["clone"], watch, None, monkeypatch)["main"]["state"] == "current"
+
+
+def test_a_failed_fetch_is_unknown_never_current(origin, watch, monkeypatch, capsys):
+    clone = origin["clone"]
+    _merge_on_main(origin["seed"], "Merge pull request #130 from azmusgb/c")  # GitHub moved on; the clone never saw it
+    _git(clone, "remote", "set-url", "origin", str(origin["bare"].parent / "gone.git"))
+    got = report(clone, watch, None, monkeypatch)
+    main = got["main"]
+    # origin/main still names the checkout's own commit, so a report that ignored the failure would say current
+    assert _sha(clone, "refs/remotes/origin/main") == _sha(clone)
+    assert main["state"] == "unknown" and main["reason"] == "fetch_failed" and main["error"]
+    assert main["github_main"] == _sha(clone)  # the last-fetched commit, kept with its fetch time
+    assert got["fetch"]["ok"] is False
+    assert json.loads(calls(watch)[-1][5])["state"] == "unknown"
+    assert "GitHub main unknown (fetch_failed)" in capsys.readouterr().out
+
+
+def test_a_failed_fetch_stays_unknown_until_one_succeeds(origin, watch, monkeypatch):
+    clone, bare = origin["clone"], origin["bare"]
+    _git(clone, "remote", "set-url", "origin", str(bare.parent / "gone.git"))
+    first = report(clone, watch, None, monkeypatch)
+    _git(clone, "remote", "set-url", "origin", str(bare))
+    again = report(clone, watch, first, monkeypatch)  # inside FETCH_EVERY: no new fetch, still unknown
+    assert again["main"]["state"] == "unknown" and len(calls(watch)) == 1
+    stale = {**again, "fetch": {**again["fetch"], "at": again["fetch"]["at"] - pull.FETCH_EVERY - 1}}
+    done = report(clone, watch, stale, monkeypatch)
+    assert done["main"]["state"] == "current" and done["fetch"]["ok"] is True and len(calls(watch)) == 2
+
+
+def test_github_main_moving_requeues_the_unchanged_checkout(origin, watch, monkeypatch):
+    clone = origin["clone"]
+    first = report(clone, watch, None, monkeypatch)
+    assert first["main"]["state"] == "current"
+    _merge_on_main(origin["seed"], "Merge pull request #140 from azmusgb/d")
+    due = {**first, "fetch": {**first["fetch"], "at": first["fetch"]["at"] - pull.FETCH_EVERY - 1}}
+    got = report(clone, watch, due, monkeypatch)
+    assert got["commit"] == first["commit"] and got["main"]["state"] == "behind"
+    assert got["main"]["behind"]["prs"] == [140] and len(calls(watch)) == 2
+
+
+def test_a_missing_github_main_ref_is_unknown(repo, watch, monkeypatch):
+    bare = repo.parent / "empty.git"
+    _git(repo.parent, "init", "-q", "--bare", "-b", "main", str(bare))  # reachable, but it has no main
+    _git(repo, "remote", "add", "origin", str(bare))
+    main = report(repo, watch, None, monkeypatch)["main"]
+    assert main["state"] == "unknown" and main["reason"] in ("fetch_failed", "no_github_main")
+    assert main["github_main"] is None and main["behind"] is None
+
+
+def test_the_pr_list_is_capped(origin, watch, monkeypatch):
+    n = pull.BEHIND_PRS_MAX + 5
+    _merge_on_main(origin["seed"], *[f"Merge pull request #{200 + i} from azmusgb/x" for i in range(n)])
+    main = report(origin["clone"], watch, None, monkeypatch)["main"]
+    assert main["behind"]["commits"] == n
+    assert main["behind"]["prs"] == list(range(205, 200 + n)) and main["behind"]["prs_more"] == 5
+
+
+class _FakeGit:
+    """Answers git like a checkout whose values are chosen by the test, and records every command."""
+
+    def __init__(self, head, github_main):
+        self.head, self.github_main, self.seen = head, github_main, []
+
+    def __call__(self, argv, **kw):
+        self.seen.append(list(argv))
+        sub = argv[3]
+        out = ""
+        if sub == "rev-parse":
+            out = self.github_main if "refs/remotes/origin/main^{commit}" in argv else self.head
+        return subprocess.CompletedProcess(argv, 0, out + "\n", "")
+
+
+@pytest.mark.parametrize("bad", ["--output=/tmp/pwned", "HEAD~1", "3153EF4", "abc", "g" * 40, "a" * 41, ""])
+def test_a_github_main_that_isnt_a_commit_is_refused(bad, watch, monkeypatch, tmp_path):
+    fake = _FakeGit("a" * 40, bad)
+    monkeypatch.delenv("LAB_MAC_WATCH", raising=False)
+    got = pull.main_status(tmp_path, "a" * 40, fake, {"ok": True, "ok_at": 1.0})
+    assert got["state"] == "unknown" and got["reason"] in ("not_a_commit", "no_github_main")
+    assert got["github_main"] is None and got["behind"] is None
+    assert not any(bad and any(bad in a for a in argv[4:]) for argv in fake.seen if argv[3] != "rev-parse")
+    assert all(argv[3] in ("rev-parse", "log") for argv in fake.seen)
+
+
+def test_a_running_commit_that_isnt_a_commit_is_refused(tmp_path):
+    fake = _FakeGit("--output=/tmp/pwned", "b" * 40)
+    got = pull.main_status(tmp_path, "--output=/tmp/pwned", fake, {"ok": True, "ok_at": 1.0})
+    assert got == {"state": "unknown", "reason": "not_a_commit", "github_main": None, "live": None,
+                   "fetched_at": None, "behind": None}
+    assert fake.seen == []
+
+
+def test_every_git_range_sits_after_end_of_options(tmp_path):
+    fake = _FakeGit("a" * 40, "b" * 40)
+    pull.main_status(tmp_path, "a" * 40, fake, {"ok": True, "ok_at": 1.0})
+    ranged = [argv for argv in fake.seen if any(".." in a for a in argv)]
+    assert ranged and all(argv.index("--end-of-options") < argv.index("a" * 40 + ".." + "b" * 40) for argv in ranged)
