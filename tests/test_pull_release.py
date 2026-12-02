@@ -1,5 +1,6 @@
 """`lab pull` reports release:print-lab (amendment A3): the checkout it runs from, queued through mac-watch's outbox."""
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -343,3 +344,46 @@ def test_a_fetch_that_times_out_leaves_no_helper_running(origin, monkeypatch, tm
                 os.kill(int(pidfile.read_text().strip()), signal.SIGKILL)
             except (ProcessLookupError, ValueError):
                 pass
+
+
+# QA's comparison inputs (c66edf2 against 532e302): each secret goes whole, with no piece of it left behind
+B64 = "Zq8pL2mN4vX7cB1k/R9tY3wE6uI0oP5aS+dF8gH2jK4lM6nB=="
+SECRET_CASES = {
+    "base64 with / (long both halves)": ("error: auth " + B64, B64),
+    "base64 with / (short halves)": ("error: auth Zq8pL2mN4vX7cB1k/R9tY3wE6uI0oP5aS", "Zq8pL2mN4vX7cB1k/R9tY3wE6uI0oP5aS"),
+    "base64 with many /": ("secret a1B2/c3D4/e5F6/g7H8/i9J0/k1L2/m3N4/o5P6/q7R8", "a1B2/c3D4/e5F6/g7H8/i9J0/k1L2/m3N4/o5P6/q7R8"),
+    "AWS secret key": ("aws_secret wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+    "AWS access key id": ("id AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE"),
+    "AWS session key id": ("id ASIAIOSFODNN7EXAMPLE", "ASIAIOSFODNN7EXAMPLE"),
+    "JWT": ("token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"),
+    "underscore-split token": ("tok abcd1234efgh_5678ijkl9012_mnop3456qrst", "abcd1234efgh_5678ijkl9012_mnop3456qrst"),
+    "dash-split 16-char pieces": ("tok Ab3dEf9hJk2LmN4p-Qr5StUv7WxY8z1A-bC2dE3fG4hI5jK6l",
+                                  "Ab3dEf9hJk2LmN4p-Qr5StUv7WxY8z1A-bC2dE3fG4hI5jK6l"),
+    # A made-up token, built at run time so GitHub push protection doesn't read the fixture as a real one.
+    "slack": ("xox" + "b-123456789012-1234567890123-AbCdEfGhIjKlMnOpQrStUvWx",
+              "xox" + "b-123456789012-1234567890123-AbCdEfGhIjKlMnOpQrStUvWx"),
+    "openai-style sk-": ("key sk-proj-abcdefghijklmnopqrstuvwxyz", "sk-proj-abcdefghijklmnopqrstuvwxyz"),
+    "google AIza": ("key AIzaSyDdI0hCZtE6vySjMm-WEfRq3CPzqKqqsHI", "AIzaSyDdI0hCZtE6vySjMm-WEfRq3CPzqKqqsHI"),
+}
+
+
+@pytest.mark.parametrize("name", SECRET_CASES)
+def test_credential_shapes_are_redacted_whole(name):
+    text, secret = SECRET_CASES[name]
+    got = pull._redact(text)
+    assert "***" in got and secret not in got
+    leftovers = [p for p in re.split(r"[/_.+=-]", secret) if len(p) >= 8 and p in got]
+    assert not leftovers, f"{name}: part of the secret is still there: {leftovers} in {got!r}"
+
+
+@pytest.mark.parametrize("text", [
+    "is at 3153EF4A1B2C3D4E5F60718293A4B5C6D7E8F901",
+    "fatal: '/private/tmp/claude-501/-Users-billrahe-dev-appliance-ui/5890ef4f-a3ea-4da9-a8a2-bcb05ecee5d5/x' missing",
+    "project C02-accepted-2026-10-28-final-print-run-variant",
+    "fatal: could not read tools/fusion/ParamsPanel/ParamsPanelManifest.json from x86_64-apple-darwin",
+    # A 40-hex API key is indistinguishable from a commit SHA, so hex stays (documented in lab/pull.py)
+    "key 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+])
+def test_commits_paths_and_plain_names_stay(text):
+    assert pull._redact(text) == text

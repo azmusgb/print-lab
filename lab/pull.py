@@ -590,20 +590,20 @@ BEHIND_LOG_MAX = 500  # commit subjects read for PR numbers
 
 
 # A fetch error is stored and sent to Pi Hub, so credentials in it are replaced first: the user:secret@ part of any URL
-# (or of a bare user:secret@host), known token prefixes, and a long run (no slashes, so a path is judged segment by
-# segment) holding a 20+ character piece that mixes letters and digits. A commit SHA in either case, and a name built
-# of plain words and numbers ("C02-accepted-2026-10-28"), stay.
+# (or of a bare user:secret@host), known token prefixes, and any run of 20+ token characters (slashes included, so a
+# base64 secret with "/" goes whole) unless every piece of it reads as plain text: a word (lower, UPPER, Capitalised or
+# camelCase with real humps), a word followed by digits ("C02", "x86"), digits, digits then letters ("2nd"), or hex.
+# Hex stays on purpose: a commit SHA and a 40-hex API key can't be told apart, and SHAs are what these errors name.
 _URL_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@'\"]+@")
 _BARE_USERINFO = re.compile(r"(?<![\w*])[^\s/@:'\"]+:[^\s/@'\"]+@")
-_TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_\w{16,}|glpat-[\w-]{16,})")
-_LONG_RUN = re.compile(r"[A-Za-z0-9+_=.-]{32,}")
-_MIXED_PIECE = re.compile(r"(?=[A-Za-z0-9+=]*[A-Za-z])(?=[A-Za-z0-9+=]*\d)[A-Za-z0-9+=]{20,}")
+_TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_\w{16,}|glpat-[\w-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}"
+                    r"|xox[abprs]-[A-Za-z0-9-]{10,}|sk-[\w-]{16,}|AIza[\w-]{30,})")
+_LONG_RUN = re.compile(r"[A-Za-z0-9+/=_.-]{20,}")
+_PLAIN_PIECE = re.compile(r"[0-9a-f]+|[0-9A-F]+|\d+[a-z]*|[A-Z]*[a-z]*(?:[A-Z][a-z]{2,})*\d*")
 
 
 def _token_like(run: str) -> bool:
-    if re.fullmatch(r"[0-9a-fA-F]+", run):
-        return False
-    return any(_MIXED_PIECE.fullmatch(piece) for piece in re.split(r"[_.-]", run))
+    return not all(_PLAIN_PIECE.fullmatch(piece) for piece in re.split(r"[/_.-]", run))
 
 
 def _redact(text: str) -> str:
