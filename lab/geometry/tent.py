@@ -19,7 +19,6 @@ def generate_tent_scad(
     fin_thickness: float = 1.2,
     neck_mm: float = 0.4,
     ridge_bar_mm: float = 8.0,
-    source_model: str | None = None,
 ) -> str:
     """Generate clean OpenSCAD code for the 15° braced tent pair."""
     rad = math.radians(lean_deg)
