@@ -54,8 +54,10 @@ def report(repo, watch, last, monkeypatch):
 def test_a_new_commit_is_queued_once(repo, watch, monkeypatch, capsys):
     head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     got = report(repo, watch, None, monkeypatch)
-    assert got == {"commit": head, "dirty": False}
-    assert calls(watch) == [["--queue-release", "print-lab", head, "0"]]
+    assert {k: got[k] for k in ("commit", "dirty")} == {"commit": head, "dirty": False}
+    assert set(got) == {"commit", "dirty", "main", "fetch"}  # main: where GitHub main stands; fetch: when it was read
+    assert [c[:4] for c in calls(watch)] == [["--queue-release", "print-lab", head, "0"]]
+    assert calls(watch)[0][4:] == ["--main", json.dumps(got["main"], separators=(",", ":"), sort_keys=True)]
     assert "Release report queued: print-lab " + head[:7] in capsys.readouterr().out
     assert report(repo, watch, got, monkeypatch) == got  # unchanged checkout: nothing queued
     assert len(calls(watch)) == 1
@@ -68,7 +70,7 @@ def test_only_code_changes_make_it_dirty(repo, watch, monkeypatch):
     assert report(repo, watch, None, monkeypatch)["dirty"] is False
     (repo / "lab" / "cli.py").write_text("x = 2\n")
     got = report(repo, watch, {"commit": "0" * 40, "dirty": False}, monkeypatch)
-    assert got["dirty"] is True and calls(watch)[-1][-1] == "1"
+    assert got["dirty"] is True and calls(watch)[-1][3] == "1"
 
 
 def test_a_refused_queue_is_retried_but_printed_once(repo, watch, monkeypatch, capsys):
@@ -80,7 +82,7 @@ def test_a_refused_queue_is_retried_but_printed_once(repo, watch, monkeypatch, c
     assert again == first and capsys.readouterr().err == ""
     (watch.parent / "fail.txt").unlink()
     done = report(repo, watch, again, monkeypatch)
-    assert set(done) == {"commit", "dirty"} and len(calls(watch)) == 1
+    assert set(done) == {"commit", "dirty", "main", "fetch"} and len(calls(watch)) == 1
 
 
 def test_no_mac_watch_or_no_checkout_does_nothing(repo, tmp_path, monkeypatch):
@@ -94,3 +96,4 @@ def test_the_default_mac_watch_is_found_under_home(repo, tmp_path, monkeypatch):
     monkeypatch.delenv("LAB_MAC_WATCH", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     assert pull.report_release(None, repo=repo) is None  # the test HOME has no mac-watch: nothing queued
+
