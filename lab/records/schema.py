@@ -3,7 +3,6 @@ from pathlib import Path
 
 from lab.records.store import RecordError, read_json
 
-RECORD_TYPES = ("question", "experiment", "setup_event", "setup_repair")
 STATUSES = ("planned", "built", "build_failed", "ready", "needs_approval", "approved", "printing", "answered",
             "abandoned")
 PROVENANCES = ("prospective", "migrated", "post_hoc")

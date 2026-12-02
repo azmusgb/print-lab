@@ -18,7 +18,6 @@ from lab.records.schema import load
 from lab.records.store import RecordError, now
 
 SCHEMA = "print-lab-index/1"
-OPEN = ("planned", "built", "build_failed", "ready", "needs_approval", "approved", "printing")
 
 
 def _sha(path: Path) -> str:

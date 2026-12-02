@@ -8,8 +8,6 @@ import json
 import sys
 from pathlib import Path
 
-CAUSES_FAILED = ("slice_failed", "slice_timeout", "studio_version", "missing_binary", "output_invalid")
-
 
 def classify(e: Exception) -> dict:
     """The hub's outcome and cause for a slicing exception (A19 P3a contract)."""
