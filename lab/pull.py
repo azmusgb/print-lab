@@ -577,29 +577,195 @@ def checkout_release(repo: Path | None = None, runner=subprocess.run) -> dict | 
     return {"commit": commit, "dirty": bool(status.stdout.strip())}
 
 
-def report_release(last: dict | None, runner=subprocess.run, watch: Path | None = None,
-                   repo: Path | None = None) -> dict | None:
-    """Queues release:print-lab through mac-watch's outbox (it sends it to Pi Hub with the mac deploy key) when the
-    checkout differs from `last`, the release last queued. Returns what to remember: the new release once queued; else
-    `last` plus the failure, so the release is tried again next run but a standing failure prints once. No mac-watch
-    installed: nothing to do."""
-    last = last if isinstance(last, dict) else {}
-    now = checkout_release(repo, runner)
-    watch = Path(os.environ.get("LAB_MAC_WATCH") or watch or Path.home().joinpath(*MAC_WATCH))
-    if now is None or now == {k: last.get(k) for k in ("commit", "dirty")} or not watch.is_file():
-        return last or None
+# Where the checkout stands against GitHub main, so a checkout that is behind isn't reported as plainly live. Only a
+# value shaped like a commit reaches a git range, and every range sits after --end-of-options.
+SHA = re.compile(r"[0-9a-f]{7,40}")
+# A PR number in a merge commit's subject ("Merge pull request #N from ...") or a squash merge's ("... (#N)")
+PR_SUBJECT = re.compile(r"^Merge pull request #(\d+)\b|\(#(\d+)\)\s*$")
+GITHUB_MAIN = "refs/remotes/origin/main"
+FETCH_EVERY = 15 * 60  # seconds between fetches of GitHub main; lab pull runs every minute
+FETCH_TIMEOUT = 30  # seconds a fetch may take before it and its transport helpers are killed
+BEHIND_PRS_MAX = 20  # PR numbers a report lists (the newest); the rest are counted in prs_more
+BEHIND_LOG_MAX = 500  # commit subjects read for PR numbers
+
+
+# A fetch error is stored and sent to Pi Hub, so credentials in it are replaced first: the user:secret@ part of any URL
+# (or of a bare user:secret@host), known token prefixes, and any run of 20+ token characters (slashes included, so a
+# base64 secret with "/" goes whole) unless every piece of it reads as plain text: a word (lower, UPPER, Capitalised or
+# camelCase with real humps), a word followed by digits ("C02", "x86"), digits, digits then letters ("2nd"), or hex.
+# Hex stays on purpose: a commit SHA and a 40-hex API key can't be told apart, and SHAs are what these errors name.
+_URL_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@'\"]+@")
+_BARE_USERINFO = re.compile(r"(?<![\w*])[^\s/@:'\"]+:[^\s/@'\"]+@")
+_TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_\w{16,}|glpat-[\w-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}"
+                    r"|xox[abprs]-[A-Za-z0-9-]{10,}|sk-[\w-]{16,}|AIza[\w-]{30,})")
+_LONG_RUN = re.compile(r"[A-Za-z0-9+/=_.-]{20,}")
+_PLAIN_PIECE = re.compile(r"[0-9a-f]+|[0-9A-F]+|\d+[a-z]*|[A-Z]*[a-z]*(?:[A-Z][a-z]{2,})*\d*")
+
+
+def _token_like(run: str) -> bool:
+    return not all(_PLAIN_PIECE.fullmatch(piece) for piece in re.split(r"[/_.-]", run))
+
+
+def _redact(text: str) -> str:
+    text = _URL_USERINFO.sub(r"\1***@", text)
+    text = _BARE_USERINFO.sub("***@", text)
+    text = _TOKEN.sub("***", text)
+    return _LONG_RUN.sub(lambda m: "***" if _token_like(m.group(0)) else m.group(0), text)
+
+
+def run_group(args, *, timeout: float, env: dict | None = None, **_):
+    """subprocess.run(capture_output=True, text=True) for a command that starts helpers (git fetch starts
+    git-remote-https or ssh): it runs in its own process group, and on timeout the whole group is killed, not only
+    the command, so no helper outlives it. Raises TimeoutExpired like subprocess.run."""
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+                          start_new_session=True) as proc:
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc)
+            proc.communicate()
+            raise
+    return subprocess.CompletedProcess(args, proc.returncode, out, err)
+
+
+def _kill_group(proc) -> None:
+    if sys.platform == "win32":
+        proc.kill()
+        return
+    import signal
     try:
-        out = runner([sys.executable, str(watch), "--queue-release", "print-lab", now["commit"],
-                      "1" if now["dirty"] else "0"], capture_output=True, text=True, timeout=30)
+        os.killpg(proc.pid, signal.SIGKILL)  # start_new_session made the command its group's leader
+    except (ProcessLookupError, PermissionError):
+        proc.kill()
+
+
+def _git(repo: Path, runner, *args, timeout: int = 10, env: dict | None = None):
+    """The finished git command, or None when git couldn't run or timed out."""
+    try:
+        return runner(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=timeout,
+                      **({"env": env} if env else {}))
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def fetch_main(repo: Path, last: dict | None, now: float, runner=None) -> dict:
+    """Fetches GitHub main into origin/main at most every FETCH_EVERY seconds. Returns what to remember:
+    {"at": the last attempt, "ok", "error", "ok_at": the last success (None if none)}. Never prompts for credentials;
+    by default (run_group) a fetch that runs past FETCH_TIMEOUT is killed with its transport helpers."""
+    last = last if isinstance(last, dict) else {}
+    at = last.get("at")
+    if isinstance(at, (int, float)) and 0 <= now - at < FETCH_EVERY:
+        return last
+    out = _git(repo, runner or run_group, "fetch", "--quiet", "--no-tags", "--end-of-options", "origin",
+               f"+refs/heads/main:{GITHUB_MAIN}", timeout=FETCH_TIMEOUT, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    if out is None:
+        error = "git fetch didn't finish"
+    else:
+        error = None if out.returncode == 0 else _redact((out.stderr or "").strip())[:200] or f"exit {out.returncode}"
+    ok_at = last.get("ok_at") if isinstance(last.get("ok_at"), (int, float)) else None
+    return {"at": now, "ok": error is None, "error": error, "ok_at": now if error is None else ok_at}
+
+
+def _reflog_time(repo: Path, runner) -> float | None:
+    """When origin/main last changed, from its reflog (any fetch, not only lab pull's), or None."""
+    out = _git(repo, runner, "log", "-g", "-1", "--date=unix", "--format=%gd", "--end-of-options", GITHUB_MAIN)
+    m = re.search(r"@\{(\d+)\}$", out.stdout.strip()) if out is not None and out.returncode == 0 else None
+    return float(m.group(1)) if m else None
+
+
+def main_status(repo: Path, live: str | None, runner, fetch: dict) -> dict:
+    """Where the running commit `live` stands against GitHub main: {"state": current | behind | unknown, "reason",
+    "github_main", "live", "fetched_at", "behind": {"commits", "prs", "prs_more"} or None}. A failed fetch, a missing
+    origin/main or a value that isn't a commit is unknown with a reason, never current; after a failed fetch the
+    last-fetched GitHub main and the comparison with it are kept for reference."""
+    out = {"state": "unknown", "reason": None, "github_main": None, "live": None, "fetched_at": None, "behind": None}
+    if not isinstance(live, str) or not SHA.fullmatch(live):
+        return {**out, "reason": "not_a_commit"}
+    out["live"] = live
+    fetched = bool(fetch.get("ok"))
+    failed = {} if fetched else {"reason": "fetch_failed", "error": fetch.get("error") or "not fetched"}
+    r = _git(repo, runner, "rev-parse", "--verify", "--quiet", "--end-of-options", GITHUB_MAIN + "^{commit}")
+    github_main = r.stdout.strip() if r is not None and r.returncode == 0 else ""
+    if not github_main:
+        return {**out, "reason": "no_github_main", **failed}
+    if not SHA.fullmatch(github_main):
+        return {**out, "reason": "not_a_commit"}
+    out["github_main"] = github_main
+    out["fetched_at"] = fetch.get("ok_at") if fetched else _reflog_time(repo, runner)
+    if github_main == live:
+        behind = {"commits": 0, "prs": [], "prs_more": 0}
+    else:
+        span = f"{live}..{github_main}"
+        count = _git(repo, runner, "rev-list", "--count", "--end-of-options", span)
+        log = _git(repo, runner, "log", "--format=%s", f"--max-count={BEHIND_LOG_MAX}", "--end-of-options", span)
+        if count is None or log is None or count.returncode or log.returncode or not count.stdout.strip().isdigit():
+            return {**out, "reason": "log_failed", **failed}
+        prs = sorted({int(m.group(1) or m.group(2))
+                      for m in map(PR_SUBJECT.search, log.stdout.splitlines()) if m})
+        behind = {"commits": int(count.stdout.strip()), "prs": prs[-BEHIND_PRS_MAX:],
+                  "prs_more": max(0, len(prs) - BEHIND_PRS_MAX)}
+    out["behind"] = behind
+    if failed:
+        return {**out, **failed}
+    return {**out, "state": "behind" if behind["commits"] else "current"}
+
+
+def _release_key(release: dict) -> tuple:
+    """What makes a release worth reporting again: the checkout, or where it stands against GitHub main."""
+    main = release.get("main") if isinstance(release.get("main"), dict) else {}
+    return (release.get("commit"), release.get("dirty"),
+            *(main.get(k) for k in ("state", "reason", "github_main")))
+
+
+def _main_words(main: dict) -> str:
+    if main["state"] == "behind":
+        b = main["behind"]
+        prs = ", ".join([f"#{n}" for n in b["prs"]] + (["more"] if b["prs_more"] else []))
+        return (f"; {b['commits']} commit{'s' if b['commits'] != 1 else ''} behind GitHub main "
+                f"{main['github_main'][:7]}" + (f" ({prs})" if prs else ""))
+    if main["state"] == "unknown":
+        return f"; GitHub main unknown ({main['reason']})"
+    return "; at GitHub main"
+
+
+def report_release(last: dict | None, runner=None, watch: Path | None = None,
+                   repo: Path | None = None, now: float | None = None) -> dict | None:
+    """Queues release:print-lab through mac-watch's outbox (it sends it to Pi Hub with the mac deploy key) when the
+    checkout, or where it stands against GitHub main, differs from `last`, the release last queued. Returns what to
+    remember: the new release once queued; else `last` plus the failure, so the release is tried again next run but a
+    standing failure prints once; either way with the latest fetch of GitHub main. No mac-watch installed: nothing to
+    do, and nothing fetched.
+
+    mac-watch's arguments stay `--queue-release print-lab <commit> <0|1>`; `--main <json>` follows them (an older
+    mac-watch reads only the first three)."""
+    last = last if isinstance(last, dict) else {}
+    watch = Path(os.environ.get("LAB_MAC_WATCH") or watch or Path.home().joinpath(*MAC_WATCH))
+    if not watch.is_file():
+        return last or None
+    repo = repo or ROOT
+    fetcher, runner = runner, runner or subprocess.run  # the fetch runs in its own process group unless injected
+    checkout = checkout_release(repo, runner)
+    if checkout is None:
+        return last or None
+    fetch = fetch_main(repo, last.get("fetch"), time.time() if now is None else now, fetcher)
+    release = {**checkout, "main": main_status(repo, checkout["commit"], runner, fetch)}
+    if _release_key(release) == _release_key(last):
+        return {**last, "fetch": fetch}
+    try:
+        out = runner([sys.executable, str(watch), "--queue-release", "print-lab", release["commit"],
+                      "1" if release["dirty"] else "0",
+                      "--main", json.dumps(release["main"], separators=(",", ":"), sort_keys=True)],
+                     capture_output=True, text=True, timeout=30)
         failure = None if out.returncode == 0 else (out.stderr or "").strip()[:200] or f"exit {out.returncode}"
     except (OSError, subprocess.TimeoutExpired) as e:
         failure = str(e) or type(e).__name__
     if failure:
         if last.get("failed") != failure:
             print(f"lab pull: mac-watch didn't queue the release report: {failure}", file=sys.stderr)
-        return {**last, "failed": failure}
-    print(f"Release report queued: print-lab {now['commit'][:7]}{' + local changes' if now['dirty'] else ''}")
-    return now
+        return {**last, "failed": failure, "fetch": fetch}
+    print(f"Release report queued: print-lab {release['commit'][:7]}"
+          f"{' + local changes' if release['dirty'] else ''}{_main_words(release['main'])}")
+    return {**release, "fetch": fetch}
 
 
 OUTAGE_ALERT_AFTER = 15 * 60  # seconds a target must keep failing before the Mac says so
