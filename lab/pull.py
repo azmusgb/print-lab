@@ -588,6 +588,23 @@ BEHIND_PRS_MAX = 20  # PR numbers a report lists (the newest); the rest are coun
 BEHIND_LOG_MAX = 500  # commit subjects read for PR numbers
 
 
+# A fetch error is stored and sent to Pi Hub, so credentials in it are replaced first: the user:secret@ part of any URL
+# (or of a bare user:secret@host), known token prefixes, and any long run that mixes letters and digits but isn't a
+# commit SHA.
+_URL_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@'\"]+@")
+_BARE_USERINFO = re.compile(r"(?<![\w*])[^\s/@:'\"]+:[^\s/@'\"]+@")
+_TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_\w{16,}|glpat-[\w-]{16,})")
+_LONG_RUN = re.compile(r"[A-Za-z0-9+/_=-]{32,}")
+
+
+def _redact(text: str) -> str:
+    text = _URL_USERINFO.sub(r"\1***@", text)
+    text = _BARE_USERINFO.sub("***@", text)
+    text = _TOKEN.sub("***", text)
+    return _LONG_RUN.sub(lambda m: m.group(0) if re.fullmatch(r"[0-9a-f]+", m.group(0)) or not (
+        re.search(r"[A-Za-z]", m.group(0)) and re.search(r"\d", m.group(0))) else "***", text)
+
+
 def _git(repo: Path, runner, *args, timeout: int = 10, env: dict | None = None):
     """The finished git command, or None when git couldn't run or timed out."""
     try:
@@ -609,7 +626,7 @@ def fetch_main(repo: Path, last: dict | None, now: float, runner=subprocess.run)
     if out is None:
         error = "git fetch didn't finish"
     else:
-        error = None if out.returncode == 0 else (out.stderr or "").strip()[:200] or f"exit {out.returncode}"
+        error = None if out.returncode == 0 else _redact((out.stderr or "").strip())[:200] or f"exit {out.returncode}"
     ok_at = last.get("ok_at") if isinstance(last.get("ok_at"), (int, float)) else None
     return {"at": now, "ok": error is None, "error": error, "ok_at": now if error is None else ok_at}
 

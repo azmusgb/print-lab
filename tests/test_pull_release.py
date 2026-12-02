@@ -257,3 +257,36 @@ def test_every_git_range_sits_after_end_of_options(tmp_path):
     pull.main_status(tmp_path, "a" * 40, fake, {"ok": True, "ok_at": 1.0})
     ranged = [argv for argv in fake.seen if any(".." in a for a in argv)]
     assert ranged and all(argv.index("--end-of-options") < argv.index("a" * 40 + ".." + "b" * 40) for argv in ranged)
+
+
+SECRETS = ("ghs_abcdefghijklmnopqrstuvwxyz0123456789", "hunter2pass", "github_pat_11ABCDEFG0123456789_abcdefghijklmnop",
+           "glpat-abcdefghijklmnopqrst", "s3cr3tT0kenValueThatIsLong0123456789abcdef")
+
+
+@pytest.mark.parametrize("stderr", [
+    "fatal: unable to access 'https://x-access-token:ghs_abcdefghijklmnopqrstuvwxyz0123456789@github.com/a/b.git/': 403",
+    "fatal: repository 'https://bill:hunter2pass@github.com/a/b.git/' not found",
+    "remote: Invalid username or password. x-access-token:ghs_abcdefghijklmnopqrstuvwxyz0123456789@github.com",
+    "fatal: Authentication failed for token github_pat_11ABCDEFG0123456789_abcdefghijklmnop",
+    "error: glpat-abcdefghijklmnopqrst rejected",
+    "fatal: bad credential s3cr3tT0kenValueThatIsLong0123456789abcdef",
+])
+def test_a_fetch_error_never_carries_credentials(stderr, tmp_path):
+    def runner(argv, **kw):
+        return subprocess.CompletedProcess(argv, 128, "", stderr)
+    got = pull.fetch_main(tmp_path, None, 1000.0, runner)
+    assert got["ok"] is False and got["error"]
+    assert not any(s in got["error"] for s in SECRETS), got["error"]
+    assert "hunter2" not in got["error"] and "ghs_" not in got["error"]
+    main = pull.main_status(tmp_path, "a" * 40, _FakeGit("a" * 40, ""), got)
+    assert main["reason"] == "fetch_failed" and main["error"] == got["error"]  # the redacted text is what is sent
+    assert not any(s in json.dumps(main) for s in SECRETS)
+
+
+def test_a_redacted_fetch_error_keeps_what_helps(tmp_path):
+    def runner(argv, **kw):
+        return subprocess.CompletedProcess(argv, 128, "", "fatal: unable to access 'https://bill:hunter2pass@github.com/"
+                                                          "azmusgb/print-lab.git/': Could not resolve host: github.com")
+    error = pull.fetch_main(tmp_path, None, 1000.0, runner)["error"]
+    assert error == ("fatal: unable to access 'https://***@github.com/azmusgb/print-lab.git/': "
+                     "Could not resolve host: github.com")
