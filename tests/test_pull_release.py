@@ -290,3 +290,56 @@ def test_a_redacted_fetch_error_keeps_what_helps(tmp_path):
     error = pull.fetch_main(tmp_path, None, 1000.0, runner)["error"]
     assert error == ("fatal: unable to access 'https://***@github.com/azmusgb/print-lab.git/': "
                      "Could not resolve host: github.com")
+
+
+@pytest.mark.parametrize("text", [
+    "error: 3153EF42CB3C5556CAF3E8ECFF531B78EFD69B4D not our ref",
+    "fatal: '/Users/bill/dev/.worktrees/print-lab/feat-release-behind-main-and-more-words/x.git' does not appear",
+    "fatal: unable to read projects/hex-tile/production/C02-accepted-2026-10-28-with-evidence-folder/manifest.json",
+    "error: cannot lock ref 'refs/remotes/origin/release-2026-12-02-kit-2-41-0-rollout-plan'",
+])
+def test_plain_words_and_commits_survive_redaction(text):
+    assert pull._redact(text) == text
+
+
+def _gone(pid, wait=5.0):
+    """True once `pid` no longer exists (a killed orphan is reaped by launchd/init a moment later)."""
+    import os
+    import time
+    end = time.monotonic() + wait
+    while time.monotonic() < end:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        try:  # a zombie still answers kill(0); ps says whether it is one
+            st = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        except OSError:
+            st = ""
+        if st.startswith("Z") or not st:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def test_a_fetch_that_times_out_leaves_no_helper_running(origin, monkeypatch, tmp_path):
+    """The fetch's transport (git-remote-https, ssh) outlived the kill of git itself; the whole group goes now."""
+    import os
+    import signal
+    clone = origin["clone"]
+    _git(clone, "remote", "set-url", "origin", "ssh://127.0.0.1/never.git")
+    pidfile = tmp_path / "helper.pid"
+    monkeypatch.setenv("GIT_SSH_COMMAND", f"sh -c 'echo $$ > {pidfile}; exec sleep 120' #")
+    monkeypatch.setattr(pull, "FETCH_TIMEOUT", 2)
+    try:
+        got = pull.fetch_main(clone, None, 1000.0)
+        assert got["ok"] is False and got["error"]
+        assert pidfile.exists(), "the stand-in ssh never started"
+        pid = int(pidfile.read_text().strip())
+        assert _gone(pid), f"the fetch's helper (pid {pid}) is still running after the timeout"
+    finally:
+        if pidfile.exists():
+            try:
+                os.kill(int(pidfile.read_text().strip()), signal.SIGKILL)
+            except (ProcessLookupError, ValueError):
+                pass

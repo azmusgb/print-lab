@@ -584,25 +584,59 @@ SHA = re.compile(r"[0-9a-f]{7,40}")
 PR_SUBJECT = re.compile(r"^Merge pull request #(\d+)\b|\(#(\d+)\)\s*$")
 GITHUB_MAIN = "refs/remotes/origin/main"
 FETCH_EVERY = 15 * 60  # seconds between fetches of GitHub main; lab pull runs every minute
+FETCH_TIMEOUT = 30  # seconds a fetch may take before it and its transport helpers are killed
 BEHIND_PRS_MAX = 20  # PR numbers a report lists (the newest); the rest are counted in prs_more
 BEHIND_LOG_MAX = 500  # commit subjects read for PR numbers
 
 
 # A fetch error is stored and sent to Pi Hub, so credentials in it are replaced first: the user:secret@ part of any URL
-# (or of a bare user:secret@host), known token prefixes, and any long run that mixes letters and digits but isn't a
-# commit SHA.
+# (or of a bare user:secret@host), known token prefixes, and a long run (no slashes, so a path is judged segment by
+# segment) holding a 20+ character piece that mixes letters and digits. A commit SHA in either case, and a name built
+# of plain words and numbers ("C02-accepted-2026-10-28"), stay.
 _URL_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@'\"]+@")
 _BARE_USERINFO = re.compile(r"(?<![\w*])[^\s/@:'\"]+:[^\s/@'\"]+@")
 _TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_\w{16,}|glpat-[\w-]{16,})")
-_LONG_RUN = re.compile(r"[A-Za-z0-9+/_=-]{32,}")
+_LONG_RUN = re.compile(r"[A-Za-z0-9+_=.-]{32,}")
+_MIXED_PIECE = re.compile(r"(?=[A-Za-z0-9+=]*[A-Za-z])(?=[A-Za-z0-9+=]*\d)[A-Za-z0-9+=]{20,}")
+
+
+def _token_like(run: str) -> bool:
+    if re.fullmatch(r"[0-9a-fA-F]+", run):
+        return False
+    return any(_MIXED_PIECE.fullmatch(piece) for piece in re.split(r"[_.-]", run))
 
 
 def _redact(text: str) -> str:
     text = _URL_USERINFO.sub(r"\1***@", text)
     text = _BARE_USERINFO.sub("***@", text)
     text = _TOKEN.sub("***", text)
-    return _LONG_RUN.sub(lambda m: m.group(0) if re.fullmatch(r"[0-9a-f]+", m.group(0)) or not (
-        re.search(r"[A-Za-z]", m.group(0)) and re.search(r"\d", m.group(0))) else "***", text)
+    return _LONG_RUN.sub(lambda m: "***" if _token_like(m.group(0)) else m.group(0), text)
+
+
+def run_group(args, *, timeout: float, env: dict | None = None, **_):
+    """subprocess.run(capture_output=True, text=True) for a command that starts helpers (git fetch starts
+    git-remote-https or ssh): it runs in its own process group, and on timeout the whole group is killed, not only
+    the command, so no helper outlives it. Raises TimeoutExpired like subprocess.run."""
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+                          start_new_session=True) as proc:
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc)
+            proc.communicate()
+            raise
+    return subprocess.CompletedProcess(args, proc.returncode, out, err)
+
+
+def _kill_group(proc) -> None:
+    if sys.platform == "win32":
+        proc.kill()
+        return
+    import signal
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)  # start_new_session made the command its group's leader
+    except (ProcessLookupError, PermissionError):
+        proc.kill()
 
 
 def _git(repo: Path, runner, *args, timeout: int = 10, env: dict | None = None):
@@ -614,15 +648,16 @@ def _git(repo: Path, runner, *args, timeout: int = 10, env: dict | None = None):
         return None
 
 
-def fetch_main(repo: Path, last: dict | None, now: float, runner=subprocess.run) -> dict:
+def fetch_main(repo: Path, last: dict | None, now: float, runner=None) -> dict:
     """Fetches GitHub main into origin/main at most every FETCH_EVERY seconds. Returns what to remember:
-    {"at": the last attempt, "ok", "error", "ok_at": the last success (None if none)}. Never prompts for credentials."""
+    {"at": the last attempt, "ok", "error", "ok_at": the last success (None if none)}. Never prompts for credentials;
+    by default (run_group) a fetch that runs past FETCH_TIMEOUT is killed with its transport helpers."""
     last = last if isinstance(last, dict) else {}
     at = last.get("at")
     if isinstance(at, (int, float)) and 0 <= now - at < FETCH_EVERY:
         return last
-    out = _git(repo, runner, "fetch", "--quiet", "--no-tags", "--end-of-options", "origin",
-               f"+refs/heads/main:{GITHUB_MAIN}", timeout=30, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    out = _git(repo, runner or run_group, "fetch", "--quiet", "--no-tags", "--end-of-options", "origin",
+               f"+refs/heads/main:{GITHUB_MAIN}", timeout=FETCH_TIMEOUT, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
     if out is None:
         error = "git fetch didn't finish"
     else:
@@ -693,7 +728,7 @@ def _main_words(main: dict) -> str:
     return "; at GitHub main"
 
 
-def report_release(last: dict | None, runner=subprocess.run, watch: Path | None = None,
+def report_release(last: dict | None, runner=None, watch: Path | None = None,
                    repo: Path | None = None, now: float | None = None) -> dict | None:
     """Queues release:print-lab through mac-watch's outbox (it sends it to Pi Hub with the mac deploy key) when the
     checkout, or where it stands against GitHub main, differs from `last`, the release last queued. Returns what to
@@ -708,10 +743,11 @@ def report_release(last: dict | None, runner=subprocess.run, watch: Path | None 
     if not watch.is_file():
         return last or None
     repo = repo or ROOT
+    fetcher, runner = runner, runner or subprocess.run  # the fetch runs in its own process group unless injected
     checkout = checkout_release(repo, runner)
     if checkout is None:
         return last or None
-    fetch = fetch_main(repo, last.get("fetch"), time.time() if now is None else now, runner)
+    fetch = fetch_main(repo, last.get("fetch"), time.time() if now is None else now, fetcher)
     release = {**checkout, "main": main_status(repo, checkout["commit"], runner, fetch)}
     if _release_key(release) == _release_key(last):
         return {**last, "fetch": fetch}
