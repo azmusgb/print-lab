@@ -29,7 +29,10 @@ def bambuddy_colours(url=None, timeout=2.0) -> dict | None:
     url = url if url is not None else bambuddy.base_url()
     if not url or url == "off":
         return {}
-    key = bambuddy.key()
+    try:
+        key = bambuddy.key()
+    except bambuddy.BambuddyError:  # the key file can't be read: a failed read, so the caller keeps what it had
+        return None
     req = urllib.request.Request(f"{url}/api/v1/inventory/spools", headers={"X-API-Key": key} if key else {})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:

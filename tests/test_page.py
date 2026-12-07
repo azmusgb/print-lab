@@ -117,3 +117,13 @@ def test_refresh_drops_a_print_that_is_now_linked(tmp_path):
     (p.root / "page.json").write_text(json.dumps({"colours": {}, "outside": [mk(7), mk(8)]}))
     page.refresh(p.root)
     assert [o["print"] for o in json.loads((p.root / "page.json").read_text())["outside"]] == [8]
+
+
+def test_a_key_file_that_cannot_be_read_keeps_the_saved_colours(tmp_path, monkeypatch):
+    srv, url = _bambuddy("bb_test")
+    try:
+        (tmp_path / "a-folder").mkdir()
+        monkeypatch.setenv("LAB_BAMBUDDY_KEY_FILE", str(tmp_path / "a-folder"))
+        assert page.bambuddy_colours(url=url) is None  # failed, not {} ("no colours")
+    finally:
+        srv.shutdown()

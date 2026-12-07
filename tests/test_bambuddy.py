@@ -179,3 +179,128 @@ def test_a_naive_midnight_adjacent_time_is_read_as_utc_not_local(monkeypatch):
     finally:
         monkeypatch.undo()
         time.tzset()
+
+
+# ---- the allow-list: the lab never queues or starts a print, and the request function holds it to that ----
+
+# Every request the lab may make to Bambuddy: (method, path pattern, query names). Adding an endpoint to
+# bambuddy.ALLOWED fails test_the_allow_list_is_pinned until it is added here too, on purpose: a new Bambuddy call is
+# an owner decision (CLAUDE.md, "Never queue or start a print job unless asked").
+EXPECTED_ALLOWED = [
+    ("GET", r"/api/v1/print-log/", ("limit", "offset")),
+    ("GET", r"/api/v1/archives/\d+", ()),
+    ("GET", r"/api/v1/updates/version", ()),
+    ("GET", r"/api/v1/library/folders/", ()),
+    ("POST", r"/api/v1/library/files/", ("folder_id", "generate_stl_thumbnails")),
+    ("GET", r"/api/v1/library/files/\d+/download", ()),
+    ("GET", r"/api/v1/library/files/\d+", ()),
+    ("DELETE", r"/api/v1/library/files/\d+", ()),
+]
+
+
+def test_the_allow_list_is_pinned():
+    assert [tuple(x) for x in bambuddy.ALLOWED] == EXPECTED_ALLOWED
+    assert not [m for m, _, _ in bambuddy.ALLOWED if m not in ("GET", "POST", "DELETE")]
+    writes = [(m, p) for m, p, _ in bambuddy.ALLOWED if m != "GET"]
+    assert writes == [("POST", r"/api/v1/library/files/"), ("DELETE", r"/api/v1/library/files/\d+")]
+
+
+def test_every_public_function_passes_the_guard_and_every_entry_is_used(monkeypatch, tmp_path):
+    made = []
+    answers = {"/api/v1/print-log/": {"items": [{"id": 7}], "total": 1}, "/api/v1/updates/version": {"version": "1.3.1"},
+               "/api/v1/library/folders/": [{"id": 3, "name": "print-lab", "parent_id": None}]}
+
+    def fake(req, timeout=None):
+        path = req.full_url.removeprefix("http://bambuddy.test")
+        made.append((req.get_method(), path))
+        return _Resp(json.dumps(answers.get(path.split("?")[0], {"id": 5})).encode())
+    monkeypatch.setattr("urllib.request.urlopen", fake)
+    f = tmp_path / "hex-tile_E-001_BLD-001-01.gcode.3mf"
+    f.write_bytes(b"abc")
+    assert bambuddy.print_log() == [{"id": 7}]
+    assert bambuddy.find_print(7) == {"id": 7}
+    assert bambuddy.archive(9) == {"id": 5}
+    assert bambuddy.version() == "1.3.1"
+    assert bambuddy.staging_folder() == 3
+    assert bambuddy.upload(f, 3)["id"] == 5
+    assert bambuddy.download(5)
+    assert bambuddy.library_file(5) == {"id": 5}
+    assert bambuddy.delete(5) is None
+    assert len(made) == 9
+    used = {bambuddy.allowed_entry(m, p) for m, p in made}
+    assert None not in used and used == {tuple(x) for x in bambuddy.ALLOWED}  # no entry is there unused
+
+
+REFUSED_PATHS = [
+    "/api/v1/queue/", "/api/v1/queue/11", "/api/v1/queue", "/api/v1/queue/11/start", "/api/v1/print-queue/",
+    "/api/v1/printers/1/print/start", "/api/v1/printers/1/print/stop", "/api/v1/printers/1/print/pause",
+    "/api/v1/printers/1/print/resume", "/api/v1/printers/1/control", "/api/v1/printers/1",
+    "/api/v1/library/files/5/print", "/api/v1/library/files/5/start", "/api/v1/library/files/5/add-to-queue",
+    "/api/v1/archives/9/reprint", "/api/v1/library/files/5/../../queue/", "/api/v1/library/files/%2e%2e/queue/",
+    "/api/v1/library/files/5/download/../../../queue/", "/api/v1/library/files/?folder_id=3&print=1",
+    "/api/v1/library/files/5?start=1", "/API/V1/QUEUE/", "//api/v1/queue/", "/api/v1/library/files/5#/queue",
+    "", "/",
+]
+
+
+@pytest.mark.parametrize("method", ["GET", "POST", "PUT", "PATCH", "DELETE", "get", "post"])
+@pytest.mark.parametrize("path", REFUSED_PATHS)
+def test_a_queue_or_start_path_is_refused_before_any_request(monkeypatch, method, path):
+    seen = _stub(monkeypatch, b"{}")
+    err = None
+    try:
+        bambuddy._call(method, path)
+    except Exception as e:
+        err = e
+    assert "req" not in seen, f"the lab sent {method} {path} to Bambuddy"
+    assert isinstance(err, bambuddy.NotAllowed) and "never queues or starts" in str(err)
+    assert not isinstance(err, bambuddy.BambuddyError)  # a read must not turn it into a quiet None
+
+
+@pytest.mark.parametrize("method,path", [
+    ("DELETE", "/api/v1/archives/9"), ("POST", "/api/v1/archives/9"), ("POST", "/api/v1/library/folders/"),
+    ("DELETE", "/api/v1/library/folders/"), ("PUT", "/api/v1/library/files/5"), ("PATCH", "/api/v1/library/files/5"),
+    ("DELETE", "/api/v1/library/files/5/download"), ("DELETE", "/api/v1/library/files/"),
+    ("POST", "/api/v1/print-log/"), ("DELETE", "/api/v1/print-log/"), ("GET", "/api/v1/inventory/spools"),
+])
+def test_another_method_or_an_unlisted_path_is_refused_too(monkeypatch, method, path):
+    seen = _stub(monkeypatch, b"{}")
+    with pytest.raises(bambuddy.NotAllowed):
+        bambuddy._json(method, path)
+    assert "req" not in seen
+
+
+def test_the_guard_runs_before_off_and_before_the_key_is_read(monkeypatch, tmp_path):
+    monkeypatch.setenv("LAB_BAMBUDDY_URL", "off")
+    monkeypatch.setenv("LAB_BAMBUDDY_KEY_FILE", str(tmp_path / "missing"))
+    with pytest.raises(bambuddy.NotAllowed):
+        bambuddy._call("POST", "/api/v1/queue/")
+    with pytest.raises(bambuddy.NotAllowed):
+        bambuddy._get("/api/v1/queue/", 5)  # reads don't swallow it
+
+
+# ---- a key file that is there but can't be read is not "no key" ----
+
+def test_a_key_file_that_cannot_be_read_is_its_own_state(monkeypatch, tmp_path):
+    folder = tmp_path / "a-folder"  # reading a folder fails with an OSError that isn't "not there"
+    folder.mkdir()
+    monkeypatch.setenv("LAB_BAMBUDDY_KEY_FILE", str(folder))
+    seen = _stub(monkeypatch, b"{}")
+    with pytest.raises(bambuddy.BambuddyError, match="can't be read") as e:
+        bambuddy.key()
+    assert "No Bambuddy API key" not in str(e.value)
+    with pytest.raises(bambuddy.BambuddyError, match="can't be read"):
+        bambuddy.version()
+    assert bambuddy.print_log() is None and "can't be read" in bambuddy.last_error()
+    assert "req" not in seen
+    bad = tmp_path / "not-text"
+    bad.write_bytes(b"\xff\xfe\x00k")
+    monkeypatch.setenv("LAB_BAMBUDDY_KEY_FILE", str(bad))
+    with pytest.raises(bambuddy.BambuddyError, match="can't be read"):
+        bambuddy.key()
+    assert "req" not in seen
+    monkeypatch.setenv("LAB_BAMBUDDY_KEY_FILE", str(tmp_path / "missing"))
+    assert bambuddy.key() is None  # not there is still "no key"
+    (tmp_path / "empty").write_text("\n")
+    monkeypatch.setenv("LAB_BAMBUDDY_KEY_FILE", str(tmp_path / "empty"))
+    assert bambuddy.key() is None
