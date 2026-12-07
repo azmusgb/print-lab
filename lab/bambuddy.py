@@ -1,13 +1,14 @@
 """Bambuddy (the household's printer manager) as print-lab sees it: read-only, except staging (platform amendment
 A12). The lab may upload a checked build into Bambuddy's `print-lab` library folder, read it back, and delete a file it
 uploaded; it never queues or starts a print. The writes are below `print_log`/`archive`, raise BambuddyError with the
-reason, and refuse any Bambuddy version but SUPPORTED_VERSION.
+reason, and refuse any Bambuddy version but SUPPORTED_VERSION. Every request goes through `_call`, which sends only
+what ALLOWED lists and raises NotAllowed for anything else before it reads the key or opens a connection.
 
 Each build is printed under a lab name like `hex-tile_E-023_BLD-023-01`; parse_lab_name picks that apart so a Bambuddy
 print can be linked back to its build. LAB_BAMBUDDY_URL changes the address ("off" disables every call). Bambuddy has
 sign-in on, so requests carry print-lab's own read-only API key, from ~/.config/bambuddy/print-lab-key
 (LAB_BAMBUDDY_KEY_FILE changes the file). Reads wait at most 5 s and return None on any failure; last_error() says
-why (off, no key, refused, no answer, unreadable), in the same words the writes raise.
+why (off, no key, a key file that can't be read, refused, no answer, unreadable), in the same words the writes raise.
 """
 import json
 import os
@@ -49,11 +50,16 @@ def parse_time(s: str | None) -> datetime | None:
 
 
 def key() -> str | None:
+    """print-lab's API key; None when there is no key file (or it is empty). A file that is there but can't be read
+    is a different state: BambuddyError saying so, never "no key"."""
     path = Path(os.environ.get("LAB_BAMBUDDY_KEY_FILE") or Path.home() / ".config/bambuddy/print-lab-key")
     try:
         return path.read_text().strip() or None
-    except OSError:
+    except FileNotFoundError:
         return None
+    except (OSError, ValueError) as e:  # ValueError: not text
+        reason = e.strerror if isinstance(e, OSError) and e.strerror else type(e).__name__
+        raise BambuddyError(f"The Bambuddy API key file {path} is there but can't be read: {reason}.") from None
 
 
 def base_url() -> str:
@@ -140,8 +146,49 @@ class BambuddyError(Exception):
     """A staging call that failed, with Bambuddy's reason when it gave one."""
 
 
+class NotAllowed(Exception):
+    """A request the lab doesn't make. It is a mistake in the code, not Bambuddy failing, so it is not a
+    BambuddyError: a read never turns it into None."""
+
+
+# Every request the lab makes to Bambuddy: (method, path pattern matched whole, query names it may carry). Reads, the
+# library upload and the library delete; nothing that queues, starts or controls a print. A new entry is an owner
+# decision, and tests/test_bambuddy.py pins this list.
+ALLOWED = (
+    ("GET", r"/api/v1/print-log/", ("limit", "offset")),
+    ("GET", r"/api/v1/archives/\d+", ()),
+    ("GET", r"/api/v1/updates/version", ()),
+    ("GET", r"/api/v1/library/folders/", ()),
+    ("POST", r"/api/v1/library/files/", ("folder_id", "generate_stl_thumbnails")),
+    ("GET", r"/api/v1/library/files/\d+/download", ()),
+    ("GET", r"/api/v1/library/files/\d+", ()),
+    ("DELETE", r"/api/v1/library/files/\d+", ()),
+)
+
+_QUERY_PART = re.compile(r"(?P<name>[a-z_]+)=[A-Za-z0-9]+", re.ASCII)
+
+
+def allowed_entry(method: str, path: str) -> tuple | None:
+    """The ALLOWED entry that covers this request, or None. The method must match exactly, the path (before any `?`)
+    must match the pattern whole, and the query may carry only the entry's names with plain values."""
+    if not isinstance(method, str) or not isinstance(path, str):
+        return None
+    route, sep, query = path.partition("?")
+    for entry in ALLOWED:
+        verb, pattern, names = entry
+        if method != verb or not re.fullmatch(pattern, route, re.ASCII):
+            continue
+        parts = [_QUERY_PART.fullmatch(x) for x in query.split("&")] if sep else []
+        if all(m and m["name"] in names for m in parts):
+            return entry
+    return None
+
+
 def _call(method: str, path: str, body: bytes | None = None, ctype: str | None = None,
           timeout: float = WRITE_TIMEOUT) -> bytes:
+    if allowed_entry(method, path) is None:  # before the key is read or anything is sent
+        raise NotAllowed(f"print-lab doesn't send {method} {path} to Bambuddy: it never queues or starts a print, and "
+                         "this request isn't in lab.bambuddy.ALLOWED.")
     url = base_url()
     if not url or url == "off":
         raise BambuddyError("Bambuddy is off (LAB_BAMBUDDY_URL).")
