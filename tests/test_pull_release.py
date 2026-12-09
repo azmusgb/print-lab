@@ -420,7 +420,8 @@ def test_pull_reports_folder_commit_and_dirty_state(tmp_path):
     assert pull.checkout_release(proj) == {"commit": own, "dirty": True}
     _git(big, "add", "-A")
     _git(big, "commit", "-qm", "own change")
-    assert pull.checkout_release(proj) == {"commit": _head(proj), "dirty": False} and _head(proj) != own
+    assert _head(proj) != own
+    assert pull.checkout_release(proj) == {"commit": _head(proj), "dirty": False}
 
 
 def test_a_standalone_checkout_reports_its_head(repo):
@@ -448,10 +449,48 @@ def test_behind_counts_only_the_folders_own_commits(tmp_path):
     (other / "a.txt").write_text("b\n")
     _git(big, "commit", "-qam", "other only (#5)")
     _git(big, "update-ref", "refs/remotes/origin/main", "HEAD")
-    got = pull.main_status(proj, own, subprocess.run, {"ok": True, "ok_at": 1.0})
-    assert got["state"] == "current" and got["behind"] == {"commits": 0, "prs": [], "prs_more": 0}
+    got = pull.main_status(proj, own, subprocess.run, {"ok": True, "ok_at": 1.0}, True)
+    assert got["state"] == "current" and got["github_main"] == own and got["behind"] == {"commits": 0, "prs": [], "prs_more": 0}
     (proj / "lab" / "cli.py").write_text("x = 2\n")
     _git(big, "commit", "-qam", "own (#6)")
     _git(big, "update-ref", "refs/remotes/origin/main", "HEAD")
-    got = pull.main_status(proj, own, subprocess.run, {"ok": True, "ok_at": 1.0})
+    got = pull.main_status(proj, own, subprocess.run, {"ok": True, "ok_at": 1.0}, True)
     assert got["state"] == "behind" and got["behind"]["commits"] == 1 and got["behind"]["prs"] == [6]
+
+
+def test_a_standalone_merge_that_adds_nothing_still_reports_head(repo):
+    _git(repo, "checkout", "-qb", "side")
+    (repo / "lab" / "cli.py").write_text("x = 9\n")
+    _git(repo, "commit", "-qam", "side")
+    _git(repo, "checkout", "-q", "-")
+    _git(repo, "merge", "-q", "-s", "ours", "--no-ff", "-m", "merge", "side")
+    head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    assert pull.checkout_release(repo) == {"commit": head, "dirty": False}
+
+
+def test_a_nested_report_compares_folder_to_folder(tmp_path, monkeypatch):
+    big = tmp_path / "home"
+    proj, other = big / "apps" / "print-lab", big / "apps" / "other"
+    (proj / "lab").mkdir(parents=True)
+    other.mkdir(parents=True)
+    (proj / "lab" / "cli.py").write_text("x = 1\n")
+    (other / "a.txt").write_text("a\n")
+    _git(big, "init", "-q")
+    _git(big, "add", "-A")
+    _git(big, "commit", "-qm", "init")
+    own = _head(proj)
+    (other / "a.txt").write_text("b\n")
+    _git(big, "commit", "-qam", "sibling ahead")
+    _git(big, "update-ref", "refs/remotes/origin/main", "HEAD")
+    got = pull.main_status(proj, own, subprocess.run, {"ok": True, "ok_at": 1.0}, True)
+    assert got["state"] == "current" and got["github_main"] == own == got["live"]
+
+
+def test_a_folder_with_no_history_is_unreadable_not_clean(tmp_path):
+    big = tmp_path / "home"
+    (big / "apps" / "new" / "lab").mkdir(parents=True)
+    (big / "x.txt").write_text("x\n")
+    _git(big, "init", "-q")
+    _git(big, "add", "x.txt")
+    _git(big, "commit", "-qm", "init")
+    assert pull.checkout_release(big / "apps" / "new") is None

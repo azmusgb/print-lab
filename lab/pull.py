@@ -562,14 +562,27 @@ CODE_PATHS = ("lab", "pyproject.toml", "uv.lock")
 MAC_WATCH = (".claude", "localai-chat", "mac-watch.py")  # under the home folder, found when a pull runs
 
 
-def checkout_release(repo: Path | None = None, runner=subprocess.run) -> dict | None:
-    """{"commit", "dirty"} for the checkout `lab` runs from, or None when it isn't a readable git checkout. The
-    commit is the one that last touched this folder and CODE_PATHS are read inside it, so a checkout nested in a
-    larger repo (apps/print-lab) isn't moved by its siblings; at a repo root that is HEAD."""
-    repo = repo or ROOT
+def _subfolder(repo: Path, runner=subprocess.run) -> bool | None:
+    """True when `repo` is a folder inside a larger git repo, False at a repo root, None when git can't say."""
     try:
-        head = runner(["git", "-C", str(repo), "log", "-1", "--format=%H", "--end-of-options", "HEAD", "--", "."],
-                      capture_output=True, text=True, timeout=10)
+        out = runner(["git", "-C", str(repo), "rev-parse", "--show-prefix"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return None if out.returncode != 0 else bool(out.stdout.strip())
+
+
+def checkout_release(repo: Path | None = None, runner=subprocess.run) -> dict | None:
+    """{"commit", "dirty"} for the checkout `lab` runs from, or None when it isn't a readable git checkout. At a repo
+    root the commit is HEAD. Nested in a larger repo (apps/print-lab) it is the commit that last touched this folder
+    (CODE_PATHS are read inside it too), so its siblings don't move it."""
+    repo = repo or ROOT
+    nested = _subfolder(repo, runner)
+    if nested is None:
+        return None
+    try:
+        head = runner(["git", "-C", str(repo), "log", "-1", "--format=%H", "--end-of-options", "HEAD", "--", "."]
+                      if nested else ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True,
+                      timeout=10)
         status = runner(["git", "-C", str(repo), "status", "--porcelain", "--", *CODE_PATHS],
                         capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
@@ -676,18 +689,20 @@ def _reflog_time(repo: Path, runner) -> float | None:
     return float(m.group(1)) if m else None
 
 
-def main_status(repo: Path, live: str | None, runner, fetch: dict) -> dict:
+def main_status(repo: Path, live: str | None, runner, fetch: dict, nested: bool = False) -> dict:
     """Where the running commit `live` stands against GitHub main: {"state": current | behind | unknown, "reason",
     "github_main", "live", "fetched_at", "behind": {"commits", "prs", "prs_more"} or None}. A failed fetch, a missing
     origin/main or a value that isn't a commit is unknown with a reason, never current; after a failed fetch the
-    last-fetched GitHub main and the comparison with it are kept for reference."""
+    last-fetched GitHub main and the comparison with it are kept for reference. `nested`: the checkout is a folder in a
+    larger repo, so GitHub main is the folder's latest commit there and the comparison counts the folder's commits."""
     out = {"state": "unknown", "reason": None, "github_main": None, "live": None, "fetched_at": None, "behind": None}
     if not isinstance(live, str) or not SHA.fullmatch(live):
         return {**out, "reason": "not_a_commit"}
     out["live"] = live
     fetched = bool(fetch.get("ok"))
     failed = {} if fetched else {"reason": "fetch_failed", "error": fetch.get("error") or "not fetched"}
-    r = _git(repo, runner, "rev-parse", "--verify", "--quiet", "--end-of-options", GITHUB_MAIN + "^{commit}")
+    r = (_git(repo, runner, "log", "-1", "--format=%H", "--end-of-options", GITHUB_MAIN, "--", ".") if nested else
+         _git(repo, runner, "rev-parse", "--verify", "--quiet", "--end-of-options", GITHUB_MAIN + "^{commit}"))
     github_main = r.stdout.strip() if r is not None and r.returncode == 0 else ""
     if not github_main:
         return {**out, "reason": "no_github_main", **failed}
@@ -699,9 +714,9 @@ def main_status(repo: Path, live: str | None, runner, fetch: dict) -> dict:
         behind = {"commits": 0, "prs": [], "prs_more": 0}
     else:
         span = f"{live}..{github_main}"
-        count = _git(repo, runner, "rev-list", "--count", "--end-of-options", span, "--", ".")  # this folder's commits
-        log = _git(repo, runner, "log", "--format=%s", f"--max-count={BEHIND_LOG_MAX}", "--end-of-options", span,
-                   "--", ".")
+        only = ("--", ".") if nested else ()  # nested: this folder's commits only
+        count = _git(repo, runner, "rev-list", "--count", "--end-of-options", span, *only)
+        log = _git(repo, runner, "log", "--format=%s", f"--max-count={BEHIND_LOG_MAX}", "--end-of-options", span, *only)
         if count is None or log is None or count.returncode or log.returncode or not count.stdout.strip().isdigit():
             return {**out, "reason": "log_failed", **failed}
         prs = sorted({int(m.group(1) or m.group(2))
@@ -749,10 +764,11 @@ def report_release(last: dict | None, runner=None, watch: Path | None = None,
     repo = repo or ROOT
     fetcher, runner = runner, runner or subprocess.run  # the fetch runs in its own process group unless injected
     checkout = checkout_release(repo, runner)
-    if checkout is None:
+    nested = _subfolder(repo, runner)
+    if checkout is None or nested is None:
         return last or None
     fetch = fetch_main(repo, last.get("fetch"), time.time() if now is None else now, fetcher)
-    release = {**checkout, "main": main_status(repo, checkout["commit"], runner, fetch)}
+    release = {**checkout, "main": main_status(repo, checkout["commit"], runner, fetch, nested)}
     if _release_key(release) == _release_key(last):
         return {**last, "fetch": fetch}
     try:
