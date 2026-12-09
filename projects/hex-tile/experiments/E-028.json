@@ -80,7 +80,7 @@
     "tabs": true,
     "notes": []
   },
-  "status": "built",
+  "status": "abandoned",
   "variants": [
     {
       "id": "E-028-A",
@@ -842,5 +842,6 @@
   "ai_observations": [],
   "comparison_validity": null,
   "prediction_outcome": null,
-  "analysis": []
+  "analysis": [],
+  "abandoned_reason": "Unnecessary"
 }
