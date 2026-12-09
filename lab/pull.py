@@ -563,10 +563,13 @@ MAC_WATCH = (".claude", "localai-chat", "mac-watch.py")  # under the home folder
 
 
 def checkout_release(repo: Path | None = None, runner=subprocess.run) -> dict | None:
-    """{"commit", "dirty"} for the checkout `lab` runs from, or None when it isn't a readable git checkout."""
+    """{"commit", "dirty"} for the checkout `lab` runs from, or None when it isn't a readable git checkout. The
+    commit is the one that last touched this folder and CODE_PATHS are read inside it, so a checkout nested in a
+    larger repo (apps/print-lab) isn't moved by its siblings; at a repo root that is HEAD."""
     repo = repo or ROOT
     try:
-        head = runner(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=10)
+        head = runner(["git", "-C", str(repo), "log", "-1", "--format=%H", "--end-of-options", "HEAD", "--", "."],
+                      capture_output=True, text=True, timeout=10)
         status = runner(["git", "-C", str(repo), "status", "--porcelain", "--", *CODE_PATHS],
                         capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
@@ -696,8 +699,9 @@ def main_status(repo: Path, live: str | None, runner, fetch: dict) -> dict:
         behind = {"commits": 0, "prs": [], "prs_more": 0}
     else:
         span = f"{live}..{github_main}"
-        count = _git(repo, runner, "rev-list", "--count", "--end-of-options", span)
-        log = _git(repo, runner, "log", "--format=%s", f"--max-count={BEHIND_LOG_MAX}", "--end-of-options", span)
+        count = _git(repo, runner, "rev-list", "--count", "--end-of-options", span, "--", ".")  # this folder's commits
+        log = _git(repo, runner, "log", "--format=%s", f"--max-count={BEHIND_LOG_MAX}", "--end-of-options", span,
+                   "--", ".")
         if count is None or log is None or count.returncode or log.returncode or not count.stdout.strip().isdigit():
             return {**out, "reason": "log_failed", **failed}
         prs = sorted({int(m.group(1) or m.group(2))

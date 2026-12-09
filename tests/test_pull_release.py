@@ -387,3 +387,71 @@ def test_credential_shapes_are_redacted_whole(name):
 ])
 def test_commits_paths_and_plain_names_stay(text):
     assert pull._redact(text) == text
+
+
+def _head(repo, *paths):
+    return subprocess.run(["git", "-C", str(repo), "log", "-1", "--format=%H", "--", *paths],
+                          capture_output=True, text=True, check=True).stdout.strip()
+
+
+def test_pull_reports_folder_commit_and_dirty_state(tmp_path):
+    """Nested in a larger repo (apps/print-lab), the report describes that folder, not the git root."""
+    big = tmp_path / "home"
+    proj, other = big / "apps" / "print-lab", big / "apps" / "other"
+    (proj / "lab").mkdir(parents=True)
+    other.mkdir(parents=True)
+    (proj / "lab" / "cli.py").write_text("x = 1\n")
+    (other / "a.txt").write_text("a\n")
+    _git(big, "init", "-q")
+    _git(big, "add", "-A")
+    _git(big, "commit", "-qm", "init")
+    own = _head(proj)
+    assert pull.checkout_release(proj) == {"commit": own, "dirty": False}
+    # (1) a change outside the folder: not dirty, same commit
+    (other / "a.txt").write_text("b\n")
+    assert pull.checkout_release(proj) == {"commit": own, "dirty": False}
+    # (3) a later commit that touches only the other folder leaves the reported commit alone
+    _git(big, "add", "-A")
+    _git(big, "commit", "-qm", "other only")
+    assert _head(big) != own
+    assert pull.checkout_release(proj) == {"commit": own, "dirty": False}
+    # (2) a change inside the folder is dirty
+    (proj / "lab" / "cli.py").write_text("x = 2\n")
+    assert pull.checkout_release(proj) == {"commit": own, "dirty": True}
+    _git(big, "add", "-A")
+    _git(big, "commit", "-qm", "own change")
+    assert pull.checkout_release(proj) == {"commit": _head(proj), "dirty": False} and _head(proj) != own
+
+
+def test_a_standalone_checkout_reports_its_head(repo):
+    head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    assert pull.checkout_release(repo) == {"commit": head, "dirty": False}
+    (repo / "projects" / "E-001.json").write_text('{"verdict": "x"}\n')  # a non-code file changed, then committed
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "data")
+    head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    assert pull.checkout_release(repo) == {"commit": head, "dirty": False}
+
+
+def test_behind_counts_only_the_folders_own_commits(tmp_path):
+    """GitHub main moving in a sibling folder is not print-lab being behind."""
+    big = tmp_path / "home"
+    proj, other = big / "apps" / "print-lab", big / "apps" / "other"
+    (proj / "lab").mkdir(parents=True)
+    other.mkdir(parents=True)
+    (proj / "lab" / "cli.py").write_text("x = 1\n")
+    (other / "a.txt").write_text("a\n")
+    _git(big, "init", "-q")
+    _git(big, "add", "-A")
+    _git(big, "commit", "-qm", "init")
+    own = _head(proj)
+    (other / "a.txt").write_text("b\n")
+    _git(big, "commit", "-qam", "other only (#5)")
+    _git(big, "update-ref", "refs/remotes/origin/main", "HEAD")
+    got = pull.main_status(proj, own, subprocess.run, {"ok": True, "ok_at": 1.0})
+    assert got["state"] == "current" and got["behind"] == {"commits": 0, "prs": [], "prs_more": 0}
+    (proj / "lab" / "cli.py").write_text("x = 2\n")
+    _git(big, "commit", "-qam", "own (#6)")
+    _git(big, "update-ref", "refs/remotes/origin/main", "HEAD")
+    got = pull.main_status(proj, own, subprocess.run, {"ok": True, "ok_at": 1.0})
+    assert got["state"] == "behind" and got["behind"]["commits"] == 1 and got["behind"]["prs"] == [6]
